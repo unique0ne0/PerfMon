@@ -406,12 +406,14 @@ function Find-RouterColumns {
     param([string[]]$Columns)
     $index = @{}
     for ($i = 0; $i -lt $Columns.Count; $i++) {
+        # CFG126: 헤더 별칭을 디스패치 코어(Get-RouterTableColumns)와 같은 집합으로 맞춘다 —
+        # 영어 헤더(`| TaskId | Status | 다음 단계 |`) 저장소도 같은 표로 읽힌다.
         switch -Regex ($Columns[$i]) {
-            '^(작업\s*)?ID$'  { if (-not $index.ContainsKey('Task')) { $index['Task'] = $i }; break }
-            '^상태$'          { $index['Status'] = $i; break }
-            '^다음\s*단계'    { $index['NextStage'] = $i; break }
-            '^담당$'          { $index['Owner'] = $i; break }
-            '^갱신'           { $index['Updated'] = $i; break }
+            '^(작업\s*)?ID$|^Task\s*ID$|^TaskId$' { if (-not $index.ContainsKey('Task')) { $index['Task'] = $i }; break }
+            '^상태$|^Status$'      { $index['Status'] = $i; break }
+            '^다음\s*단계'         { $index['NextStage'] = $i; break }
+            '^담당$'               { $index['Owner'] = $i; break }
+            '^갱신'                { $index['Updated'] = $i; break }
         }
     }
     if ($index.ContainsKey('Task') -and $index.ContainsKey('Status') -and $index.ContainsKey('NextStage')) { return $index }

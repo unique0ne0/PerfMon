@@ -282,6 +282,9 @@ function Update-RouterRowAfterStage {
     if (-not $next) { return $false }
     $routerPath = Resolve-RepoPath '.agents/briefs/handoff-log.md'
     $lines = @(Get-Content -LiteralPath $routerPath -Encoding UTF8)
+    # CFG126: 열 위치는 표 헤더 이름으로 잡는다(blogger: `| TaskId | 상태 | 다음 단계 | 담당 |
+    # Blocked by | 갱신 | 요약 |`). 헤더를 못 찾을 때만 기존 휴리스틱으로 폴백한다.
+    $routerColumns = Get-RouterTableColumns -Lines $lines
     $changed = $false
     $normSelf = Get-NormalizedTaskId -TaskId $TaskId
     $stamp = [datetime]::Now.ToString('yyyy-MM-dd')
@@ -291,19 +294,30 @@ function Update-RouterRowAfterStage {
         if ($cells.Count -lt 3) { continue }
         if ((Get-NormalizedTaskId -TaskId $cells[0]) -ne $normSelf) { continue }
         # "다음 단계" 칸(3번째 이후)과 갱신 칸(마지막)을 찾는다 — 7컬럼/6컬럼 방언 모두 지원.
-        $stageIdx = -1
-        for ($c = 2; $c -lt $cells.Count; $c++) {
-            if ($cells[$c] -match '다음\s*:|다음 단계') { $stageIdx = $c; break }
+        # 헤더를 찾았으면 헤더가 가리키는 칸만 쓴다(없는 열은 건드리지 않는다). 헤더를 못 찾았을
+        # 때만 예전 휴리스틱으로 폴백한다 — 열 순서가 다른 저장소에서 요약 칸을 덮어쓰지 않기 위함.
+        if ($routerColumns) {
+            if (-not $routerColumns.ContainsKey('NextStage')) { continue }
+            $stageIdx = [int]$routerColumns['NextStage']
+        } else {
+            $stageIdx = -1
+            for ($c = 2; $c -lt $cells.Count; $c++) {
+                if ($cells[$c] -match '다음\s*:|다음 단계') { $stageIdx = $c; break }
+            }
+            if ($stageIdx -lt 0) { $stageIdx = 3 }
         }
-        if ($stageIdx -lt 0) { $stageIdx = 3 }
-        if ($stageIdx -ge $cells.Count) { continue }
+        if ($stageIdx -lt 0 -or $stageIdx -ge $cells.Count) { continue }
         $newStage = "작업 $TaskId $Stage 단계 완료 — 다음: $next"
         if ($cells[$stageIdx] -eq $newStage) { return $false }
         $cells[$stageIdx] = $newStage
-        # 갱신 칸은 마지막 칸이다. 기존 이력이 날짜 뒤에 붙어 있으면 이력은 보존하고
-        # 날짜 접두사만 교체한다. 빈 셀도 이번 갱신일로 채운다.
-        $lastIdx = $cells.Count - 1
-        if ($lastIdx -gt $stageIdx) {
+        # 갱신 칸은 헤더의 '갱신'/'갱신일' 열, 헤더가 없으면 마지막 칸이다. 기존 이력이 날짜
+        # 뒤에 붙어 있으면 이력은 보존하고 날짜 접두사만 교체한다. 빈 셀도 이번 갱신일로 채운다.
+        if ($routerColumns) {
+            $lastIdx = if ($routerColumns.ContainsKey('Updated')) { [int]$routerColumns['Updated'] } else { -1 }
+        } else {
+            $lastIdx = $cells.Count - 1
+        }
+        if ($lastIdx -ge 0 -and $lastIdx -lt $cells.Count -and $lastIdx -ne $stageIdx) {
             $priorUpdated = [string]$cells[$lastIdx]
             if ($priorUpdated -match '^\d{4}-\d{2}-\d{2}(.*)$') {
                 $cells[$lastIdx] = $stamp + $Matches[1]

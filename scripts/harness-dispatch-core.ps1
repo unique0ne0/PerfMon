@@ -503,17 +503,32 @@ function Get-DirtyCurrentHashes {
     return $map
 }
 
+function Get-RouterStatusColumnIndex {
+    # CFG126: 라우터 작업 표 헤더에서 '상태'/'Status' 열 인덱스를 찾는다. 열 순서가 다른
+    # 저장소(blogger: `| TaskId | 상태 | ... |`)에서 3번째 칸 고정은 엉뚱한 칸을 읽는다.
+    # 작업 표 헤더를 못 찾으면 기존 값 2로 폴백하고 1회 경고한다.
+    [CmdletBinding()]
+    param([string[]]$Lines)
+    $columns = Get-RouterTableColumns -Lines $Lines
+    if ($columns -and $columns.ContainsKey('Status')) { return [int]$columns['Status'] }
+    Write-Warning "라우터 작업 표 헤더를 찾지 못해 상태 열을 3번째 칸(인덱스 2)으로 가정합니다."
+    return 2
+}
+
 function Get-RouterRowInfo {
     # 라우터 표에서 "작업 행"만 반환한다. 첫 칸을 정규화(영숫자만·대문자)한 뒤 `^[A-Z]+\d+$`에
     # 맞아야 한다 — 팀표 헤더('기본 팀')·구분행(':---')·빈 칸·기타 표는 $null. 정규화가 하이픈
     # 표기(CS-030 → CS030)를 흡수하므로 과거 작업 ID도 작업 행으로 인식된다(CFG-BL-097).
-    param([string]$Line)
+    # CFG126: 상태 열 인덱스는 호출자가 헤더에서 해석해 넘긴다. 미지정 시 기존 동작(3번째 칸).
+    param([string]$Line, [int]$StatusIndex = 2)
     if ([string]::IsNullOrWhiteSpace($Line) -or $Line -notmatch '^\s*\|') { return $null }
     $cells = @($Line.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
     if ($cells.Count -lt 3) { return $null }
     $tId = $cells[0]
     if ((Get-NormalizedTaskId -TaskId $tId) -notmatch '^[A-Z]+\d+$') { return $null }
-    return @{ TaskId = $tId; Status = $cells[2]; Cells = $cells }
+    $status = ''
+    if ($StatusIndex -ge 0 -and $StatusIndex -lt $cells.Count) { $status = $cells[$StatusIndex] }
+    return @{ TaskId = $tId; Status = $status; Cells = $cells }
 }
 
 function Restore-RouterOutOfScopeRows {
@@ -584,8 +599,10 @@ function Test-PlanningCreatedPacketRow {
     $routerPath = Resolve-RepoPath '.agents/briefs/handoff-log.md'
     if (-not (Test-Path -LiteralPath $routerPath)) { return $false }
     $status = $null
-    foreach ($line in @(Get-Content -LiteralPath $routerPath -Encoding UTF8)) {
-        $info = Get-RouterRowInfo -Line $line
+    $routerLines = @(Get-Content -LiteralPath $routerPath -Encoding UTF8)
+    $statusIndex = Get-RouterStatusColumnIndex -Lines $routerLines
+    foreach ($line in $routerLines) {
+        $info = Get-RouterRowInfo -Line $line -StatusIndex $statusIndex
         if ($info -and (Get-NormalizedTaskId -TaskId $info.TaskId) -eq $norm) { $status = $info.Status; break }
     }
     if ($status -ne 'WAITING') { return $false }

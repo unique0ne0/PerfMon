@@ -77,8 +77,11 @@ function Get-QueueRouterRows {
     # 캐시하지 않는다 — 항목 간 의존 재검증은 항상 디스크를 다시 읽는다.
     $rows = @{}
     if (-not (Test-Path -LiteralPath $script:QueueRouterPath)) { return $rows }
-    foreach ($line in @(Get-Content -LiteralPath $script:QueueRouterPath -Encoding UTF8)) {
-        $info = Get-RouterRowInfo -Line $line
+    $lines = @(Get-Content -LiteralPath $script:QueueRouterPath -Encoding UTF8)
+    # CFG126: 상태 열은 표 헤더 이름으로 찾는다(패킷 열이 없는 blogger 헤더에서 3번째 칸은 '다음 단계').
+    $statusIndex = Get-RouterStatusColumnIndex -Lines $lines
+    foreach ($line in $lines) {
+        $info = Get-RouterRowInfo -Line $line -StatusIndex $statusIndex
         if (-not $info) { continue }
         $rows[(Get-NormalizedTaskId -TaskId $info.TaskId)] = $info
     }
@@ -103,8 +106,10 @@ function Test-QueueArchivedDone {
     if ([string]::IsNullOrWhiteSpace($norm)) { return $false }
     if (-not (Test-Path -LiteralPath $script:QueueArchiveDir)) { return $false }
     foreach ($f in @(Get-ChildItem -LiteralPath $script:QueueArchiveDir -Filter 'router-done-rows-*.md' -File -ErrorAction SilentlyContinue)) {
-        foreach ($line in @(Get-Content -LiteralPath $f.FullName -Encoding UTF8)) {
-            $info = Get-RouterRowInfo -Line $line
+        $archiveLines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8)
+        $statusIndex = Get-RouterStatusColumnIndex -Lines $archiveLines
+        foreach ($line in $archiveLines) {
+            $info = Get-RouterRowInfo -Line $line -StatusIndex $statusIndex
             if (-not $info) { continue }
             if ((Get-NormalizedTaskId -TaskId $info.TaskId) -ne $norm) { continue }
             if ($info.Status.Trim().ToUpperInvariant() -eq 'DONE') { return $true }
@@ -116,11 +121,29 @@ function Test-QueueArchivedDone {
 function Resolve-QueuePacketPath {
     param([object]$Row, [string]$TaskId)
     $briefsDir = Join-Path $script:QueueRepoRoot '.agents\briefs'
+    # CFG126/R2: 2번째 칸이 '상태'인 라우터(패킷 열 없음)에서는 요약·상태 칸의 다른 링크를
+    # 패킷으로 오인하면 안 된다. 파일명이 '<TaskId>-'로 시작할 때만 링크를 신뢰하고, 아니면
+    # 아래 글롭 폴백으로 넘긴다. 하이픈 표기 TaskId(CS-030)도 원문 그대로 함께 허용한다.
     if ($Row -and $Row.Cells.Count -ge 2) {
         $m = [regex]::Match([string]$Row.Cells[1], '\]\(([^)]+)\)')
         if ($m.Success) {
-            $candidate = Join-Path $briefsDir ($m.Groups[1].Value.Trim() -replace '/', '\')
-            if (Test-Path -LiteralPath $candidate) { return $candidate }
+            $linkRel = $m.Groups[1].Value.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($linkRel) -and $linkRel -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+                $normalizedLink = ($linkRel -replace '/', '\').TrimEnd('\')
+                $leaf = if ([string]::IsNullOrWhiteSpace($normalizedLink)) { '' } else { ($normalizedLink -split '\\')[-1] }
+                $idPrefixes = @($TaskId)
+                if ($Row.TaskId -and [string]$Row.TaskId -ne $TaskId) { $idPrefixes += [string]$Row.TaskId }
+                $looksLikePacket = $false
+                foreach ($prefix in $idPrefixes) {
+                    if ($leaf.StartsWith("$prefix-", [System.StringComparison]::OrdinalIgnoreCase)) { $looksLikePacket = $true; break }
+                }
+                if ($looksLikePacket) {
+                    try {
+                        $candidate = Join-Path $briefsDir $normalizedLink
+                        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+                    } catch { }
+                }
+            }
         }
     }
     foreach ($dir in @((Join-Path $briefsDir 'packets'), $script:QueueArchiveDir)) {

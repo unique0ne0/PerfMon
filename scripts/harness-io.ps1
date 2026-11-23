@@ -258,3 +258,38 @@ function Get-Sha256FileHex {
         finally { $stream.Dispose() }
     } finally { $hashAlg.Dispose() }
 }
+
+# CFG126: 라우터 작업 표의 헤더 이름 → 열 인덱스 매핑. 열 순서가 다른 저장소(예: blogger의
+# `| TaskId | 상태 | 다음 단계 | 담당 | Blocked by | 갱신 | 요약 |`)에서 상태 열을 3번째 칸으로
+# 고정하면 엉뚱한 칸을 읽는다. 헤더 행 다음 줄이 구분행(`| --- |`)인 표만 인정해 인용 블록·
+# Amendments 속 표에 속지 않게 하고, 첫 칸이 작업 ID 별칭인 첫 표를 쓴다.
+# 반환: @{ Task; Status; NextStage; Updated } — 없는 열은 키가 없다. 작업 표가 없으면 $null.
+function Get-RouterTableColumns {
+    param([string[]]$Lines)
+    if (-not $Lines -or $Lines.Count -lt 2) { return $null }
+    for ($i = 0; $i -lt ($Lines.Count - 1); $i++) {
+        $headerLine = [string]$Lines[$i]
+        if ([string]::IsNullOrWhiteSpace($headerLine) -or $headerLine -notmatch '^\s*\|') { continue }
+        $separatorLine = [string]$Lines[$i + 1]
+        if ([string]::IsNullOrWhiteSpace($separatorLine) -or $separatorLine -notmatch '^\s*\|') { continue }
+        $headerCells = @($headerLine.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+        $separatorCells = @($separatorLine.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+        if ($headerCells.Count -lt 2 -or $separatorCells.Count -lt 2) { continue }
+        $isSeparator = $true
+        foreach ($cell in $separatorCells) {
+            if ($cell -notmatch '^:?-{2,}:?$') { $isSeparator = $false; break }
+        }
+        if (-not $isSeparator) { continue }
+        if ($headerCells[0] -notmatch '^(작업\s*)?ID$|^Task\s*ID$|^TaskId$') { continue }
+        $columns = @{ Task = 0 }
+        for ($c = 1; $c -lt $headerCells.Count; $c++) {
+            $name = $headerCells[$c]
+            if ($name -match '^상태$|^Status$') { if (-not $columns.ContainsKey('Status')) { $columns['Status'] = $c } }
+            elseif ($name -match '^다음\s*단계|^Next\s*Stage') { if (-not $columns.ContainsKey('NextStage')) { $columns['NextStage'] = $c } }
+            elseif ($name -match '^갱신|^Updated?$') { if (-not $columns.ContainsKey('Updated')) { $columns['Updated'] = $c } }
+        }
+        if (-not $columns.ContainsKey('Status')) { continue }
+        return $columns
+    }
+    return $null
+}
