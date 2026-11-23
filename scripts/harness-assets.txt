@@ -35,5 +35,6 @@ harness-session-continuation.ps1
 harness-dispatch-core.ps1
 agy-models.txt
 invoke-image-gen.ps1
+verify-step-guard.ps1
 run-packet-queue.ps1
 harness-assets.txt
