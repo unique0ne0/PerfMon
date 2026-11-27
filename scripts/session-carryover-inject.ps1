@@ -13,7 +13,11 @@
     # claude = SessionStart JSON carrying both the user-facing "처리 대기 목록" (systemMessage)
     #          and the existing carry-over body (hookSpecificOutput.additionalContext).
     [ValidateSet('text', 'gemini', 'claude')][string]$Format = 'text',
-    [double]$IdleHours = 2
+    [double]$IdleHours = 2,
+    # CFG128 레인 필터(/0 전용).  Start/Prompt는 무시한다(세션 시작 시점엔 레인이 미정).
+    # 빈 문자열·'all' = 전체 보기.  이름 형식은 List 분기에서만 검증한다(무검증 바인딩 —
+    # ValidatePattern을 걸면 잘못된 이름이 exit 1이 되어 /0 화면이 오류로 끊긴다).
+    [string]$Lane = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +109,43 @@ function Get-CarryoverBucket {
     return '태그 없음'
 }
 
+# ── 레인(lane) — CFG128 ───────────────────────────────────────────────────
+# 한 프로젝트에서 성격이 다른 세션(디자인·코딩 등)을 레인으로 나눈다.  레인 이름은 소문자
+# 정규화 후 비교하며, 인계 항목은 줄 끝 태그 영역의 `[lane:<이름>]`, 패킷은 `## Transition`의
+# `- Lane:` 줄로 표기한다.  표기가 없거나 형식이 깨진 값은 shared로 안전 폴백한다(훅 차단 금지).
+# `shared`(태그 없음 — 모든 레인에서 보임)·`all`(전체 보기)은 레인 이름으로 쓰지 않는다.
+$script:LaneNamePattern = '^[a-z0-9][a-z0-9-]{0,15}$'
+$script:LaneReservedNames = @('shared', 'all')
+
+function Test-LaneName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name -cmatch $script:LaneNamePattern)
+}
+
+function ConvertTo-LaneName {
+    # 소문자 정규화 + 형식·예약어 검증.  위반은 $null(호출자가 폴백을 고른다).
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
+    $value = $Name.Trim().ToLowerInvariant()
+    if (-not (Test-LaneName $value)) { return $null }
+    if ($script:LaneReservedNames -contains $value) { return $null }
+    return $value
+}
+
+function Get-CarryoverLineLane {
+    # 줄 끝 태그 영역(`(\s*\[[^\]]*\])+\s*$`)의 `[lane:<값>]`만 본다 — 본문·굵은 제목 안의
+    # 언급은 레인 표기가 아니다.  태그 없음·형식 위반·예약어는 shared.
+    param([string]$Line)
+    $tail = [regex]::Match($Line, '((?:\s*\[[^\]]*\])+)\s*$')
+    if (-not $tail.Success) { return 'shared' }
+    $m = [regex]::Match($tail.Groups[1].Value, '\[lane:([^\]]*)\]', 'IgnoreCase')
+    if (-not $m.Success) { return 'shared' }
+    $lane = ConvertTo-LaneName $m.Groups[1].Value
+    if (-not $lane) { return 'shared' }
+    return $lane
+}
+
 function Get-CarryoverPendingItems {
     # 미소비 인계 파일들에서 미체크 `- [ ]` 항목 줄만 추려 돌려준다.
     param([System.IO.FileInfo[]]$Files)
@@ -181,23 +222,58 @@ function Get-CarryoverSection {
     }
 }
 
-function Get-PacketTitleFromFile {
-    # 대시보드(task-status.ps1 Get-PacketTitle)와 같은 규칙: 패킷 상단 40줄의 '- Title:' 줄,
-    # 없으면 파일명 slug.  패킷을 못 찾으면 '-'.
+function Get-PacketFile {
+    # 패킷 파일 하나를 찾는다(packets → archive).  같은 ID 파일이 둘 이상이면 모호하므로 $null.
     param([string]$BriefsDir, [string]$TaskId)
     foreach ($dir in @((Join-Path $BriefsDir 'packets'), (Join-Path $BriefsDir 'archive'))) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
         $pk = @(Get-ChildItem -LiteralPath $dir -Filter "$TaskId-*.md" -File -ErrorAction SilentlyContinue)
-        if ($pk.Count -ne 1) { continue }
-        $title = ''
-        try {
-            $head = @(Get-Content -LiteralPath $pk[0].FullName -Encoding UTF8 -TotalCount 40 | Where-Object { $_ -match '^\s*-\s*Title\s*:\s*\S' } | Select-Object -First 1)
-            if ($head.Count -gt 0) { $title = ($head[0] -replace '^\s*-\s*Title\s*:\s*', '').Trim() }
-        } catch { }
-        if (-not $title) { $title = [regex]::Replace([System.IO.Path]::GetFileNameWithoutExtension($pk[0].Name), '^' + [regex]::Escape($TaskId) + '-', '') }
-        return $title
+        if ($pk.Count -eq 1) { return $pk[0] }
     }
-    return '-'
+    return $null
+}
+
+function Get-PacketTitleFromFile {
+    # 대시보드(task-status.ps1 Get-PacketTitle)와 같은 규칙: 패킷 상단 40줄의 '- Title:' 줄,
+    # 없으면 파일명 slug.  패킷을 못 찾으면 '-'.
+    param([string]$BriefsDir, [string]$TaskId)
+    $pk = Get-PacketFile -BriefsDir $BriefsDir -TaskId $TaskId
+    if (-not $pk) { return '-' }
+    $title = ''
+    try {
+        $head = @(Get-Content -LiteralPath $pk.FullName -Encoding UTF8 -TotalCount 40 | Where-Object { $_ -match '^\s*-\s*Title\s*:\s*\S' } | Select-Object -First 1)
+        if ($head.Count -gt 0) { $title = ($head[0] -replace '^\s*-\s*Title\s*:\s*', '').Trim() }
+    } catch { }
+    if (-not $title) { $title = [regex]::Replace([System.IO.Path]::GetFileNameWithoutExtension($pk.Name), '^' + [regex]::Escape($TaskId) + '-', '') }
+    return $title
+}
+
+function Get-PacketLaneFromFile {
+    # 패킷의 `## Transition` 섹션 안 `- Lane:` 줄만 읽는다(Amendments·인용문·코드 펜스 무시, 줄 수 제한 없음).
+    # 줄이 없거나 형식 위반이면 shared.  디스패처·verify·대시보드는 이 필드를 쓰지 않는다.
+    param([string]$BriefsDir, [string]$TaskId)
+    $pk = Get-PacketFile -BriefsDir $BriefsDir -TaskId $TaskId
+    if (-not $pk) { return 'shared' }
+    try {
+        $inFence = $false
+        $inTransition = $false
+        foreach ($line in (Get-Content -LiteralPath $pk.FullName -Encoding UTF8)) {
+            if ($line -match '^\s*```') { $inFence = -not $inFence; continue }
+            if ($inFence) { continue }
+            if ($line -match '^\s*#{1,6}\s') {
+                if ($inTransition) { break }
+                $inTransition = ($line -match '^\s*#{1,6}\s+Transition\s*$')
+                continue
+            }
+            if (-not $inTransition) { continue }
+            $m = [regex]::Match($line, '^\s*-\s*Lane\s*:\s*(.*)$', 'IgnoreCase')
+            if (-not $m.Success) { continue }
+            $lane = ConvertTo-LaneName $m.Groups[1].Value
+            if ($lane) { return $lane }
+            return 'shared'
+        }
+    } catch { }
+    return 'shared'
 }
 
 function Get-RouterPacketEntries {
@@ -236,7 +312,7 @@ function Get-RouterPacketEntries {
             }
         }
         $section = if ($status -match '^ACTIVE\b') { '처리대상패킷' } else { '관찰/보류' }
-        [void]$entries.Add(@{ IsPacket = $true; Section = $section; Id = $id; Title = (Get-PacketTitleFromFile -BriefsDir $BriefsDir -TaskId $id); Desc = ($parts -join ' / ') })
+        [void]$entries.Add(@{ IsPacket = $true; Section = $section; Id = $id; Lane = (Get-PacketLaneFromFile -BriefsDir $BriefsDir -TaskId $id); Title = (Get-PacketTitleFromFile -BriefsDir $BriefsDir -TaskId $id); Desc = ($parts -join ' / ') })
     }
     return ,$entries
 }
@@ -259,15 +335,44 @@ function Get-ImprovementBacklogEntries {
         $t = [regex]::Match($text, '^【(.+?)】\s*(.*)$')
         if ($t.Success) { $title = $t.Groups[1].Value; $desc = $t.Groups[2].Value.Trim() }
         else { $title = $text; $desc = '' }
-        [void]$entries.Add(@{ IsImprovement = $true; Section = '개선후보'; Prefix = 'a'; Id = $blId; Title = $title; Desc = $desc })
+        [void]$entries.Add(@{ IsImprovement = $true; Section = '개선후보'; Prefix = 'a'; Id = $blId; Lane = 'shared'; Title = $title; Desc = $desc })
     }
     return ,$entries
 }
 
+function Get-LaneLine {
+    # 목록 첫 줄 레인 줄(P2).  레인 줄은 **필터 전** 전체 항목·패킷에서 계산한다(필터 후 0건이어도
+    # 표시).  레인이 하나도 없고 필터도 없으면 $null(기존 출력과 바이트 동일).
+    #   필터 보기: 현재 레인 맨 앞([lane], 신규면 [lane](신규)) + 나머지 이름순 + 다른 레인 미결.
+    #   전체 보기: 이름순 + ' (전체 보기)'.  '다른 레인 미결'은 필터로 가려진 건수를 알리는
+    #   값이므로 전체 보기(가려진 것 없음)에서는 붙이지 않는다.
+    param([object[]]$Entries, [string]$Lane)
+    $Entries = @($Entries)
+    $lanes = @($Entries | Where-Object { $_.Lane -and $_.Lane -ne 'shared' } | ForEach-Object { $_.Lane } | Sort-Object -Unique)
+    if ([string]::IsNullOrEmpty($Lane) -or $Lane -eq 'all') {
+        if ($lanes.Count -eq 0) { return $null }
+        return "레인: $($lanes -join ' · ') (전체 보기)"
+    }
+    $head = "[$Lane]"
+    if (-not ($lanes -contains $Lane)) { $head += '(신규)' }
+    $others = @($lanes | Where-Object { $_ -ne $Lane })
+    $line = "레인: $((@($head) + $others) -join ' · ')"
+    $counts = New-Object System.Collections.ArrayList
+    foreach ($other in $others) {
+        $count = @($Entries | Where-Object { $_.Lane -eq $other }).Count
+        if ($count -gt 0) { [void]$counts.Add("$other $count") }
+    }
+    if ($counts.Count -gt 0) { $line += " — 다른 레인 미결: $($counts -join ' · ')" }
+    return $line
+}
+
 function Get-PendingEntries {
     # 인계 미체크 항목 + 라우터 패킷 + 개선후보 백로그를 구역 순서대로 정렬한 항목 목록.  항목 =
-    # @{ Section; Id; Title; Desc }.  구역 안 순서: 패킷 → 인계(태그 우선순위 순).
-    param([System.IO.FileInfo[]]$Files, [string]$BriefsDir)
+    # @{ Section; Id; Lane; Title; Desc }.  구역 안 순서: 패킷 → 인계(태그 우선순위 순).
+    # Lane 필터(현재 레인 + shared)는 해결·중복 정리(Get-CarryoverPendingItems)와 레인 줄 계산이
+    # 끝난 **뒤**에 적용한다 — 필터가 해결 판정이나 가려진 레인 건수를 바꾸면 안 된다.
+    # 반환 = @{ Entries = <정렬된 필터 후 항목>; LaneLine = <레인 줄 | $null> }.
+    param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [string]$Lane = '')
     $all = New-Object System.Collections.ArrayList
     $packetEntries = Get-RouterPacketEntries -BriefsDir $BriefsDir
     foreach ($e in $packetEntries) { [void]$all.Add($e) }
@@ -302,23 +407,31 @@ function Get-PendingEntries {
                 $rest = (($tail + ' ' + $rest).Trim())
             }
             $id = Get-CarryoverItemId $line
-            [void]$all.Add(@{ Section = (Get-CarryoverSection $key); Id = $(if ($id) { $id } else { '-' }); Title = $title; Desc = $rest })
+            [void]$all.Add(@{ Section = (Get-CarryoverSection $key); Id = $(if ($id) { $id } else { '-' }); Lane = (Get-CarryoverLineLane $line); Title = $title; Desc = $rest })
         }
     }
+    # 레인 줄은 필터 전 전체에서 계산한다(필터 후 0건이어도 레인 줄은 남는다).
+    $laneLine = Get-LaneLine -Entries @($all) -Lane $Lane
     $ordered = New-Object System.Collections.ArrayList
     foreach ($sec in $script:ListSectionOrder) {
-        foreach ($e in $all) { if ($e.Section -eq $sec) { [void]$ordered.Add($e) } }
+        foreach ($e in $all) {
+            if ($e.Section -ne $sec) { continue }
+            if ($Lane -and $Lane -ne 'all' -and $e.Lane -ne $Lane -and $e.Lane -ne 'shared') { continue }
+            [void]$ordered.Add($e)
+        }
     }
-    return ,$ordered
+    return [pscustomobject]@{ Entries = $ordered; LaneLine = $laneLine }
 }
 
 function Format-PendingList {
     # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 통번호 목록으로 만든다.  요약은 자르지 않는다.  MaxBytes > 0이면 줄 단위로만 자르고
-    # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null.
-    param([object[]]$Entries, [int]$FileCount, [int]$PacketCount, [int]$MaxBytes = 0, [string]$Nl = "`n", [int]$DescMax = 70)
+    # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null(레인 줄만 있는 경우는
+    # 호출자가 처리한다).  LaneLine이 있으면 목록 첫 줄에 그대로 둔다.
+    param([object[]]$Entries, [int]$FileCount, [int]$PacketCount, [int]$MaxBytes = 0, [string]$Nl = "`n", [int]$DescMax = 70, [string]$LaneLine = '')
     $Entries = @($Entries)
     if ($Entries.Count -eq 0) { return $null }
     $blocks = New-Object System.Collections.ArrayList   # @{ Text; IsEntry }
+    if (-not [string]::IsNullOrEmpty($LaneLine)) { [void]$blocks.Add(@{ Text = $LaneLine; IsEntry = $false }) }
     $impCount = @($Entries | Where-Object { $_.IsImprovement }).Count
     $impNote = if ($impCount -gt 0) { " · 개선후보 ${impCount}건" } else { '' }
     [void]$blocks.Add(@{ Text = "== 처리 대기 목록: 인계 파일 ${FileCount}개 · 미체크 $($Entries.Count - $PacketCount - $impCount)건 · 패킷 ${PacketCount}건${impNote} =="; IsEntry = $false })
@@ -364,20 +477,27 @@ function Format-PendingList {
 
 function Get-CarryoverPendingMessage {
     # 사용자 화면용 목록(systemMessage).  항목이 0건이면 $null을 돌려 systemMessage 키 자체를
-    # 만들지 않는다.  실패는 호출자가 삼킨다(세션 시작을 막지 않는다).
+    # 만들지 않는다.  실패는 호출자가 삼킨다(세션 시작을 막지 않는다).  Start는 레인 필터를
+    # 하지 않는다(세션 시작 시점엔 레인 미정) — 레인 줄만 전체 보기 형태로 붙는다.
     param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [int]$MaxBytes = 4096)
-    $entries = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
+    $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
+    $entries = @($result.Entries)
     $packets = @($entries | Where-Object { $_.IsPacket }).Count
-    return (Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n")
+    return (Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n" -LaneLine $result.LaneLine)
 }
 
 function Get-CarryoverCompactList {
     # /0 명령용.  상한 없이 전문을 보여 준다.  항목이 없으면 안내 문구.
-    param([System.IO.FileInfo[]]$Files, [string]$BriefsDir)
-    $entries = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
+    # 레인 필터 후 0건이어도 레인 줄이 있으면 그 줄 + 안내 문구를 낸다(R2).
+    param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [string]$Lane = '')
+    $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir -Lane $Lane
+    $entries = @($result.Entries)
     $packets = @($entries | Where-Object { $_.IsPacket }).Count
-    $text = Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets
-    if ($null -eq $text) { return '처리 대기 항목이 없습니다.' }
+    $text = Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -LaneLine $result.LaneLine
+    if ($null -eq $text) {
+        if (-not [string]::IsNullOrEmpty($result.LaneLine)) { return "$($result.LaneLine)`n처리 대기 항목이 없습니다." }
+        return '처리 대기 항목이 없습니다.'
+    }
     return $text
 }
 
@@ -504,6 +624,22 @@ try {
         try { $hookPayload = $stdinText | ConvertFrom-Json } catch { $hookPayload = $null }
     }
 
+    # CFG128: -Lane 검증은 List 분기에서만 하고, briefs 디렉터리 확인보다 **먼저** 한다
+    # (프로젝트 밖에서 `/0 bad!`를 쳐도 같은 오류 한 줄을 받는다).  형식 위반·예약어
+    # `shared`는 오류 한 줄 + exit 0 — 목록을 내지 않고 세션을 막지도 않는다.
+    # `all`과 빈 값은 전체 보기다.  Start/Prompt는 -Lane을 무시한다.
+    $laneFilter = ''
+    if ($Event -eq 'List' -and -not [string]::IsNullOrWhiteSpace($Lane)) {
+        $laneValue = $Lane.Trim().ToLowerInvariant()
+        if ($laneValue -ne 'all') {
+            if (-not (Test-LaneName $laneValue) -or $laneValue -eq 'shared') {
+                [Console]::Out.Write("레인 이름 형식 오류: $($Lane.Trim())")
+                exit 0
+            }
+            $laneFilter = $laneValue
+        }
+    }
+
     $isExplicitProjectRoot = -not [string]::IsNullOrWhiteSpace($ProjectRoot)
     if (-not $isExplicitProjectRoot) {
         # Same upward .agents\briefs search as session-health-hook.ps1 (CFG095),
@@ -538,7 +674,7 @@ try {
     $files = @(Get-ChildItem -LiteralPath $briefsDir -Filter 'session-carryover-*.md' -File -ErrorAction SilentlyContinue)
 
     if ($Event -eq 'List') {
-        [Console]::Out.Write((Get-CarryoverCompactList -Files @($files | Sort-Object -Property @{ Expression = { Get-CarryoverSortTime $_ } }) -BriefsDir $briefsDir))
+        [Console]::Out.Write((Get-CarryoverCompactList -Files @($files | Sort-Object -Property @{ Expression = { Get-CarryoverSortTime $_ } }) -BriefsDir $briefsDir -Lane $laneFilter))
         exit 0
     }
 
