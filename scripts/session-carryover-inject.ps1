@@ -14,7 +14,7 @@
     #          and the existing carry-over body (hookSpecificOutput.additionalContext).
     [ValidateSet('text', 'gemini', 'claude')][string]$Format = 'text',
     [double]$IdleHours = 2,
-    # CFG128 레인 필터(/0 전용).  Start/Prompt는 무시한다(세션 시작 시점엔 레인이 미정).
+    # CFG128/CFG129 레인 필터(/0 전용).  Start/Prompt는 무시한다(-Lane을 넘기지 않는다).
     # 빈 문자열·'all' = 전체 보기.  이름 형식은 List 분기에서만 검증한다(무검증 바인딩 —
     # ValidatePattern을 걸면 잘못된 이름이 exit 1이 되어 /0 화면이 오류로 끊긴다).
     [string]$Lane = ''
@@ -109,11 +109,12 @@ function Get-CarryoverBucket {
     return '태그 없음'
 }
 
-# ── 레인(lane) — CFG128 ───────────────────────────────────────────────────
-# 한 프로젝트에서 성격이 다른 세션(디자인·코딩 등)을 레인으로 나눈다.  레인 이름은 소문자
-# 정규화 후 비교하며, 인계 항목은 줄 끝 태그 영역의 `[lane:<이름>]`, 패킷은 `## Transition`의
-# `- Lane:` 줄로 표기한다.  표기가 없거나 형식이 깨진 값은 shared로 안전 폴백한다(훅 차단 금지).
-# `shared`(태그 없음 — 모든 레인에서 보임)·`all`(전체 보기)은 레인 이름으로 쓰지 않는다.
+# ── 레인(lane) — CFG128, CFG129 재정의 ─────────────────────────────────────
+# 레인은 세션 상태가 아니라 항목(인계 미결 항목·패킷)의 업무 분류다.  이름은 소문자 정규화
+# 후 비교하며, 인계 항목은 줄 끝 태그 영역의 `[lane:<이름>]`, 패킷은 `## Transition`의
+# `- Lane:` 줄로 표기한다.  표기가 없거나 형식이 깨진 값은 shared(미분류)로 안전 폴백한다
+# (훅 차단 금지).  `-Lane <x>` 필터는 엄격해서 shared를 숨기고 `— 미분류 N`으로 건수만 알린다.
+# `shared`(미분류)·`all`(전체 보기)은 레인 이름으로 쓰지 않는다.
 $script:LaneNamePattern = '^[a-z0-9][a-z0-9-]{0,15}$'
 $script:LaneReservedNames = @('shared', 'all')
 
@@ -343,9 +344,10 @@ function Get-ImprovementBacklogEntries {
 function Get-LaneLine {
     # 목록 첫 줄 레인 줄(P2).  레인 줄은 **필터 전** 전체 항목·패킷에서 계산한다(필터 후 0건이어도
     # 표시).  레인이 하나도 없고 필터도 없으면 $null(기존 출력과 바이트 동일).
-    #   필터 보기: 현재 레인 맨 앞([lane], 신규면 [lane](신규)) + 나머지 이름순 + 다른 레인 미결.
-    #   전체 보기: 이름순 + ' (전체 보기)'.  '다른 레인 미결'은 필터로 가려진 건수를 알리는
-    #   값이므로 전체 보기(가려진 것 없음)에서는 붙이지 않는다.
+    #   필터 보기: 선택한 레인 맨 앞([lane], 신규면 [lane](신규)) + 나머지 이름순 + 다른 레인 미결
+    #              + ' — 미분류 N'(shared 건수, 0이면 생략).
+    #   전체 보기: 이름순 + ' (전체 보기)'.  '다른 레인 미결'·'미분류'는 필터로 가려진 건수를
+    #   알리는 값이므로 전체 보기(가려진 것 없음)에서는 붙이지 않는다.
     param([object[]]$Entries, [string]$Lane)
     $Entries = @($Entries)
     $lanes = @($Entries | Where-Object { $_.Lane -and $_.Lane -ne 'shared' } | ForEach-Object { $_.Lane } | Sort-Object -Unique)
@@ -363,14 +365,16 @@ function Get-LaneLine {
         if ($count -gt 0) { [void]$counts.Add("$other $count") }
     }
     if ($counts.Count -gt 0) { $line += " — 다른 레인 미결: $($counts -join ' · ')" }
+    $sharedCount = @($Entries | Where-Object { $_.Lane -eq 'shared' }).Count
+    if ($sharedCount -gt 0) { $line += " — 미분류 $sharedCount" }
     return $line
 }
 
 function Get-PendingEntries {
     # 인계 미체크 항목 + 라우터 패킷 + 개선후보 백로그를 구역 순서대로 정렬한 항목 목록.  항목 =
     # @{ Section; Id; Lane; Title; Desc }.  구역 안 순서: 패킷 → 인계(태그 우선순위 순).
-    # Lane 필터(현재 레인 + shared)는 해결·중복 정리(Get-CarryoverPendingItems)와 레인 줄 계산이
-    # 끝난 **뒤**에 적용한다 — 필터가 해결 판정이나 가려진 레인 건수를 바꾸면 안 된다.
+    # Lane 필터(엄격 — `Lane -eq <x>`만, shared는 숨김)는 해결·중복 정리(Get-CarryoverPendingItems)와
+    # 레인 줄 계산이 끝난 **뒤**에 적용한다 — 필터가 해결 판정이나 가려진 레인 건수를 바꾸면 안 된다.
     # 반환 = @{ Entries = <정렬된 필터 후 항목>; LaneLine = <레인 줄 | $null> }.
     param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [string]$Lane = '')
     $all = New-Object System.Collections.ArrayList
@@ -416,7 +420,7 @@ function Get-PendingEntries {
     foreach ($sec in $script:ListSectionOrder) {
         foreach ($e in $all) {
             if ($e.Section -ne $sec) { continue }
-            if ($Lane -and $Lane -ne 'all' -and $e.Lane -ne $Lane -and $e.Lane -ne 'shared') { continue }
+            if ($Lane -and $Lane -ne 'all' -and $e.Lane -ne $Lane) { continue }
             [void]$ordered.Add($e)
         }
     }
@@ -478,7 +482,7 @@ function Format-PendingList {
 function Get-CarryoverPendingMessage {
     # 사용자 화면용 목록(systemMessage).  항목이 0건이면 $null을 돌려 systemMessage 키 자체를
     # 만들지 않는다.  실패는 호출자가 삼킨다(세션 시작을 막지 않는다).  Start는 레인 필터를
-    # 하지 않는다(세션 시작 시점엔 레인 미정) — 레인 줄만 전체 보기 형태로 붙는다.
+    # 하지 않는다(Start에는 -Lane을 넘기지 않는다) — 레인 줄만 전체 보기 형태로 붙는다.
     param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [int]$MaxBytes = 4096)
     $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
     $entries = @($result.Entries)
