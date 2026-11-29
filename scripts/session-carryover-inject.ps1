@@ -424,43 +424,77 @@ function Get-PendingEntries {
             [void]$ordered.Add($e)
         }
     }
-    return [pscustomobject]@{ Entries = $ordered; LaneLine = $laneLine }
+    # CFG130: 전체 보기(-Lane 미지정·all)일 때만 미분류 블록 → 레인별 블록 구성(P1).
+    # 필터 보기(`-Lane <x>`)는 종전 그대로 단일 목록이다.
+    $groupByLane = ((-not $Lane) -or $Lane -eq 'all')
+    return [pscustomobject]@{ Entries = $ordered; LaneLine = $laneLine; GroupByLane = $groupByLane }
 }
 
 function Format-PendingList {
     # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 통번호 목록으로 만든다.  요약은 자르지 않는다.  MaxBytes > 0이면 줄 단위로만 자르고
     # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null(레인 줄만 있는 경우는
     # 호출자가 처리한다).  LaneLine이 있으면 목록 첫 줄에 그대로 둔다.
-    param([object[]]$Entries, [int]$FileCount, [int]$PacketCount, [int]$MaxBytes = 0, [string]$Nl = "`n", [int]$DescMax = 70, [string]$LaneLine = '')
+    # CFG130: -GroupByLane(전체 보기 전용)이고 shared가 아닌 레인 항목이 1건 이상일 때만
+    # "미분류 블록(구역순) → 레인 이름순 블록 × 구역순"으로 렌더링하고, 그 밖(필터 보기·무레인)은
+    # 기존 단일 목록 경로 그대로다.  블록 경계는 `Lane` 변화 감지가 아니라 이 스위치로만 정한다.
+    param([object[]]$Entries, [int]$FileCount, [int]$PacketCount, [int]$MaxBytes = 0, [string]$Nl = "`n", [int]$DescMax = 70, [string]$LaneLine = '', [switch]$GroupByLane)
     $Entries = @($Entries)
     if ($Entries.Count -eq 0) { return $null }
-    $blocks = New-Object System.Collections.ArrayList   # @{ Text; IsEntry }
-    if (-not [string]::IsNullOrEmpty($LaneLine)) { [void]$blocks.Add(@{ Text = $LaneLine; IsEntry = $false }) }
+    $sharedEntries = @($Entries | Where-Object { -not $_.Lane -or $_.Lane -eq 'shared' })
+    $laneEntries = @($Entries | Where-Object { $_.Lane -and $_.Lane -ne 'shared' })
+    $laneNames = @($laneEntries | ForEach-Object { $_.Lane } | Sort-Object -Unique)
+    $isLaneGrouped = ($GroupByLane.IsPresent -and $laneEntries.Count -gt 0)
+    $blocks = New-Object System.Collections.ArrayList   # @{ Text; IsEntry; Lane }
+    if (-not [string]::IsNullOrEmpty($LaneLine)) { [void]$blocks.Add(@{ Text = $LaneLine; IsEntry = $false; Lane = $null }) }
     $impCount = @($Entries | Where-Object { $_.IsImprovement }).Count
     $impNote = if ($impCount -gt 0) { " · 개선후보 ${impCount}건" } else { '' }
-    [void]$blocks.Add(@{ Text = "== 처리 대기 목록: 인계 파일 ${FileCount}개 · 미체크 $($Entries.Count - $PacketCount - $impCount)건 · 패킷 ${PacketCount}건${impNote} =="; IsEntry = $false })
+    [void]$blocks.Add(@{ Text = "== 처리 대기 목록: 인계 파일 ${FileCount}개 · 미체크 $($Entries.Count - $PacketCount - $impCount)건 · 패킷 ${PacketCount}건${impNote} =="; IsEntry = $false; Lane = $null })
+    # 그룹 = 미분류 블록(헤더 없음) 또는 레인 블록(헤더 있음).  블록 안은 4구역 순서를 다시 돈다.
+    $groups = New-Object System.Collections.ArrayList
+    if ($isLaneGrouped) {
+        if ($sharedEntries.Count -gt 0) { [void]$groups.Add(@{ Entries = $sharedEntries; IsLane = $false; Lane = $null }) }
+        foreach ($laneName in $laneNames) {
+            [void]$groups.Add(@{ Entries = @($laneEntries | Where-Object { $_.Lane -eq $laneName }); IsLane = $true; Lane = $laneName })
+        }
+    } else {
+        [void]$groups.Add(@{ Entries = $Entries; IsLane = $false; Lane = $null })
+    }
     $n = 0
     $a = 0
-    foreach ($sec in $script:ListSectionOrder) {
-        $inSec = @($Entries | Where-Object { $_.Section -eq $sec })
-        if ($inSec.Count -eq 0) { continue }
-        [void]$blocks.Add(@{ Text = "[$sec]"; IsEntry = $false })
-        foreach ($e in $inSec) {
-            # 개선후보는 미결 목록 번호와 섞이지 않게 a1, a2… 로 따로 센다.
-            if ($e.IsImprovement) { $a++; $label = "a$a" } else { $n++; $label = "$n" }
-            if ($e.Desc) {
-                # 제목 줄 끝 공백 2칸 = 마크다운 강제 줄바꿈(없으면 VSCode가 요약을 제목 줄에 이어 붙여 렌더링한다)
-                $text = "$label. $($e.Title) ($($e.Id))  $Nl    $($e.Desc)"
-            } else {
-                $text = "$label. $($e.Title) ($($e.Id))"
+    foreach ($g in $groups) {
+        if ($g.IsLane) { [void]$blocks.Add(@{ Text = "── 레인: $($g.Lane) ──"; IsEntry = $false; Lane = $g.Lane }) }
+        foreach ($sec in $script:ListSectionOrder) {
+            $inSec = @($g.Entries | Where-Object { $_.Section -eq $sec })
+            if ($inSec.Count -eq 0) { continue }
+            [void]$blocks.Add(@{ Text = "[$sec]"; IsEntry = $false; Lane = $null })
+            foreach ($e in $inSec) {
+                # 개선후보는 미결 목록 번호와 섞이지 않게 a1, a2… 로 따로 센다(개선후보는 항상 미분류 블록).
+                if ($e.IsImprovement) { $a++; $label = "a$a" } else { $n++; $label = "$n" }
+                if ($e.Desc) {
+                    # 제목 줄 끝 공백 2칸 = 마크다운 강제 줄바꿈(없으면 VSCode가 요약을 제목 줄에 이어 붙여 렌더링한다)
+                    $text = "$label. $($e.Title) ($($e.Id))  $Nl    $($e.Desc)"
+                } else {
+                    $text = "$label. $($e.Title) ($($e.Id))"
+                }
+                [void]$blocks.Add(@{ Text = $text; IsEntry = $true; Lane = $e.Lane })
             }
-            [void]$blocks.Add(@{ Text = $text; IsEntry = $true })
         }
     }
     if ($MaxBytes -le 0) { return (@($blocks | ForEach-Object { $_.Text }) -join $Nl) }
 
     $total = $Entries.Count
-    $reserve = $utf8NoBom.GetByteCount("${Nl}…외 ${total}건")
+    # 예약 바이트: 레인 블록 경로가 아니면 현행 그대로(무레인·필터 보기 바이트 동일).  레인 블록
+    # 경로에서는 생략분 내역 접미의 상한(모든 건이 생략된 경우)을 예약해 4096을 넘지 않게 한다.
+    $reserveText = "${Nl}…외 ${total}건"
+    if ($isLaneGrouped) {
+        $reserveParts = New-Object System.Collections.ArrayList
+        if ($sharedEntries.Count -gt 0) { [void]$reserveParts.Add("미분류 $($sharedEntries.Count)") }
+        foreach ($laneName in $laneNames) {
+            [void]$reserveParts.Add("$laneName $(@($laneEntries | Where-Object { $_.Lane -eq $laneName }).Count)")
+        }
+        if ($reserveParts.Count -gt 0) { $reserveText += " (" + ($reserveParts -join ' · ') + ")" }
+    }
+    $reserve = $utf8NoBom.GetByteCount($reserveText)
     $kept = New-Object System.Collections.ArrayList
     $used = 0
     $fitsAll = $true
@@ -476,7 +510,34 @@ function Format-PendingList {
     $keptEntries = @($kept | Where-Object { $_.IsEntry }).Count
     $omitted = $total - $keptEntries
     if ($omitted -lt 1) { return (@($kept | ForEach-Object { $_.Text }) -join $Nl) }
-    return ((@($kept | ForEach-Object { $_.Text }) -join $Nl) + "${Nl}…외 ${omitted}건")
+    $suffix = "${Nl}…외 ${omitted}건"
+    if ($isLaneGrouped) {
+        # $kept에 들어가지 못한 접미 구간의 IsEntry 블록에서 레인별 생략 건수를 센다.
+        $omittedShared = 0
+        $omittedLanes = @{}
+        for ($bi = $kept.Count; $bi -lt $blocks.Count; $bi++) {
+            $b = $blocks[$bi]
+            if (-not $b.IsEntry) { continue }
+            if ($b.Lane -and $b.Lane -ne 'shared') {
+                if ($omittedLanes.ContainsKey($b.Lane)) { $omittedLanes[$b.Lane] = $omittedLanes[$b.Lane] + 1 } else { $omittedLanes[$b.Lane] = 1 }
+            } else {
+                $omittedShared++
+            }
+        }
+        $omittedLaneTotal = 0
+        foreach ($laneName in $laneNames) { if ($omittedLanes.ContainsKey($laneName)) { $omittedLaneTotal += $omittedLanes[$laneName] } }
+        if ($omittedLaneTotal -gt 0) {
+            $suffixParts = New-Object System.Collections.ArrayList
+            if ($omittedShared -gt 0) { [void]$suffixParts.Add("미분류 $omittedShared") }
+            foreach ($laneName in $laneNames) {
+                if ($omittedLanes.ContainsKey($laneName)) { [void]$suffixParts.Add("$laneName $($omittedLanes[$laneName])") }
+            }
+            $suffix = "${Nl}…외 ${omitted}건 (" + ($suffixParts -join ' · ') + ")"
+        }
+        # 블록 헤더만 남을 만큼 좁으면 선행 개행 없이 접미만 낸다.
+        if ($kept.Count -eq 0) { return $suffix.Substring($Nl.Length) }
+    }
+    return ((@($kept | ForEach-Object { $_.Text }) -join $Nl) + $suffix)
 }
 
 function Get-CarryoverPendingMessage {
@@ -487,7 +548,7 @@ function Get-CarryoverPendingMessage {
     $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
     $entries = @($result.Entries)
     $packets = @($entries | Where-Object { $_.IsPacket }).Count
-    return (Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n" -LaneLine $result.LaneLine)
+    return (Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n" -LaneLine $result.LaneLine -GroupByLane:$result.GroupByLane)
 }
 
 function Get-CarryoverCompactList {
@@ -497,7 +558,7 @@ function Get-CarryoverCompactList {
     $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir -Lane $Lane
     $entries = @($result.Entries)
     $packets = @($entries | Where-Object { $_.IsPacket }).Count
-    $text = Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -LaneLine $result.LaneLine
+    $text = Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -LaneLine $result.LaneLine -GroupByLane:$result.GroupByLane
     if ($null -eq $text) {
         if (-not [string]::IsNullOrEmpty($result.LaneLine)) { return "$($result.LaneLine)`n처리 대기 항목이 없습니다." }
         return '처리 대기 항목이 없습니다.'
