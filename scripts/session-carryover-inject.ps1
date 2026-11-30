@@ -467,10 +467,11 @@ function Format-PendingList {
             $inSec = @($g.Entries | Where-Object { $_.Section -eq $sec })
             if ($inSec.Count -eq 0) { continue }
             # 구역 제목 앞 빈 줄 1개(사용자 지시 2026-12-01 — 첫 == 줄 아래 빈 줄도 이것으로 생긴다)
-            [void]$blocks.Add(@{ Text = "$Nl[$sec]"; IsEntry = $false; Lane = $null })
+            [void]$blocks.Add(@{ Text = "$Nl**[$sec]**"; IsEntry = $false; Lane = $null })
             foreach ($e in $inSec) {
                 # 개선후보는 미결 목록 번호와 섞이지 않게 a1, a2… 로 따로 센다(개선후보는 항상 미분류 블록).
-                if ($e.IsImprovement) { $a++; $label = "a$a" } else { $n++; $label = "$n" }
+                # 숫자 뒤 '\.' = 마크다운 번호 목록 해석 방지(목록이 되면 제목·요약 사이 빈 줄·들여쓰기가 생긴다, 2026-12-01)
+                if ($e.IsImprovement) { $a++; $label = "a$a" } else { $n++; $label = "$n\" }
                 if ($e.Desc) {
                     # 제목 줄 끝 공백 2칸 = 마크다운 강제 줄바꿈(없으면 VSCode가 요약을 제목 줄에 이어 붙여 렌더링한다)
                     $text = "$label. $($e.Title) ($($e.Id))  $Nl    $($e.Desc)"
