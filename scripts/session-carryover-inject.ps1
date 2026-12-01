@@ -351,9 +351,16 @@ function Get-LaneLine {
     param([object[]]$Entries, [string]$Lane)
     $Entries = @($Entries)
     $lanes = @($Entries | Where-Object { $_.Lane -and $_.Lane -ne 'shared' } | ForEach-Object { $_.Lane } | Sort-Object -Unique)
-    if ([string]::IsNullOrEmpty($Lane) -or $Lane -eq 'all') {
+    if ($Lane -eq 'all') {
         if ($lanes.Count -eq 0) { return $null }
         return "레인: $($lanes -join ' · ') (전체 보기)"
+    }
+    if ([string]::IsNullOrEmpty($Lane)) {
+        # 기본 보기(인수 없는 /0·세션 시작, 2026-12-01 사용자 지시): 미분류만 출력하고
+        # 레인 항목은 이름+건수로만 알린다.  레인이 없으면 $null(줄 생략).
+        if ($lanes.Count -eq 0) { return $null }
+        $parts = @($lanes | ForEach-Object { $ln = $_; "$ln $(@($Entries | Where-Object { $_.Lane -eq $ln }).Count)" })
+        return "레인: $($parts -join ' · ') (전체는 /0 all)"
     }
     $head = "[$Lane]"
     if (-not ($lanes -contains $Lane)) { $head += '(신규)' }
@@ -420,13 +427,15 @@ function Get-PendingEntries {
     foreach ($sec in $script:ListSectionOrder) {
         foreach ($e in $all) {
             if ($e.Section -ne $sec) { continue }
-            if ($Lane -and $Lane -ne 'all' -and $e.Lane -ne $Lane) { continue }
+            if ([string]::IsNullOrEmpty($Lane)) {
+                if ($e.Lane -and $e.Lane -ne 'shared') { continue }   # 기본 보기 = 미분류만
+            } elseif ($Lane -ne 'all' -and $e.Lane -ne $Lane) { continue }
             [void]$ordered.Add($e)
         }
     }
-    # CFG130: 전체 보기(-Lane 미지정·all)일 때만 미분류 블록 → 레인별 블록 구성(P1).
-    # 필터 보기(`-Lane <x>`)는 종전 그대로 단일 목록이다.
-    $groupByLane = ((-not $Lane) -or $Lane -eq 'all')
+    # CFG130: 전체 보기(`-Lane all`)일 때만 미분류 블록 → 레인별 블록 구성(P1).
+    # 기본 보기(미지정)·필터 보기(`-Lane <x>`)는 단일 목록이다.
+    $groupByLane = ($Lane -eq 'all')
     return [pscustomobject]@{ Entries = $ordered; LaneLine = $laneLine; GroupByLane = $groupByLane }
 }
 
@@ -544,13 +553,16 @@ function Format-PendingList {
 
 function Get-CarryoverPendingMessage {
     # 사용자 화면용 목록(systemMessage).  항목이 0건이면 $null을 돌려 systemMessage 키 자체를
-    # 만들지 않는다.  실패는 호출자가 삼킨다(세션 시작을 막지 않는다).  Start는 레인 필터를
-    # 하지 않는다(Start에는 -Lane을 넘기지 않는다) — 레인 줄만 전체 보기 형태로 붙는다.
+    # 만들지 않는다.  실패는 호출자가 삼킨다(세션 시작을 막지 않는다).  Start에는 -Lane을
+    # 넘기지 않으므로 기본 보기(인수 없는 /0과 동일 — 미분류만 + 레인 이름·건수 줄)다.
     param([System.IO.FileInfo[]]$Files, [string]$BriefsDir, [int]$MaxBytes = 4096)
     $result = Get-PendingEntries -Files $Files -BriefsDir $BriefsDir
     $entries = @($result.Entries)
     $packets = @($entries | Where-Object { $_.IsPacket }).Count
-    return (Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n" -LaneLine $result.LaneLine -GroupByLane:$result.GroupByLane)
+    $text = Format-PendingList -Entries $entries -FileCount @($Files).Count -PacketCount $packets -MaxBytes $MaxBytes -Nl "`r`n" -LaneLine $result.LaneLine -GroupByLane:$result.GroupByLane
+    # 미분류 0건이어도 레인 항목이 있으면 레인 줄은 알린다(레인 항목이 세션 시작에서 통째로 사라지지 않게).
+    if ($null -eq $text -and -not [string]::IsNullOrEmpty($result.LaneLine)) { return "$($result.LaneLine)`r`n처리 대기 항목이 없습니다." }
+    return $text
 }
 
 function Get-CarryoverCompactList {
@@ -694,7 +706,7 @@ try {
     # CFG128: -Lane 검증은 List 분기에서만 하고, briefs 디렉터리 확인보다 **먼저** 한다
     # (프로젝트 밖에서 `/0 bad!`를 쳐도 같은 오류 한 줄을 받는다).  형식 위반·예약어
     # `shared`는 오류 한 줄 + exit 0 — 목록을 내지 않고 세션을 막지도 않는다.
-    # `all`과 빈 값은 전체 보기다.  Start/Prompt는 -Lane을 무시한다.
+    # 빈 값 = 기본 보기(미분류만 + 레인 건수), `all` = 전체 보기.  Start/Prompt는 -Lane을 무시한다.
     $laneFilter = ''
     if ($Event -eq 'List' -and -not [string]::IsNullOrWhiteSpace($Lane)) {
         $laneValue = $Lane.Trim().ToLowerInvariant()
@@ -704,7 +716,7 @@ try {
                 exit 0
             }
             $laneFilter = $laneValue
-        }
+        } else { $laneFilter = 'all' }
     }
 
     $isExplicitProjectRoot = -not [string]::IsNullOrWhiteSpace($ProjectRoot)
