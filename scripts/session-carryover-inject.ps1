@@ -207,7 +207,7 @@ function Get-CarryoverPendingItems {
 #   사용자결정필요 = [사용자결정대기] [승인대기]
 #   다음순서 = [다음순서] + 도래한 [시간경과] + 태그 없음·기타
 #   관찰/보류 = 미도래·날짜 미상 [시간경과] + 라우터 WAITING·장기보류·기타 상태
-#   개선후보 = backlog.md 미해결 표에서 summary가 `[개선]`으로 시작하는 행.  번호 대신 a1, a2…
+#   개선후보 = backlog.md 미해결 표에서 summary가 `[개선]`으로 시작하는 행.  번호 대신 z1, z2…
 $script:ListSectionOrder = @('처리대상패킷', '사용자결정필요', '개선후보', '다음순서', '관찰/보류')
 
 function Get-CarryoverSection {
@@ -478,9 +478,9 @@ function Format-PendingList {
             # 구역 제목 앞 빈 줄 1개(사용자 지시 2026-12-01 — 첫 == 줄 아래 빈 줄도 이것으로 생긴다)
             [void]$blocks.Add(@{ Text = "$Nl**[$sec]**"; IsEntry = $false; Lane = $null })
             foreach ($e in $inSec) {
-                # 개선후보는 미결 목록 번호와 섞이지 않게 a1, a2… 로 따로 센다(개선후보는 항상 미분류 블록).
+                # 개선후보는 미결 목록 번호와 섞이지 않게 z1, z2… 로 따로 센다(`a`는 사용자 전용 식별 문자, 2026-12-01)(개선후보는 항상 미분류 블록).
                 # 숫자 뒤 '\.' = 마크다운 번호 목록 해석 방지(목록이 되면 제목·요약 사이 빈 줄·들여쓰기가 생긴다, 2026-12-01)
-                if ($e.IsImprovement) { $a++; $label = "a$a" } else { $n++; $label = "$n\" }
+                if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n\" }
                 if ($e.Desc) {
                     # 제목 줄 끝 공백 2칸 = 마크다운 강제 줄바꿈(없으면 VSCode가 요약을 제목 줄에 이어 붙여 렌더링한다)
                     $text = "$label. $($e.Title) ($($e.Id))  $Nl    $($e.Desc)"
