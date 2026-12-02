@@ -513,7 +513,7 @@ function Format-PendingList {
                 # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
                 if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
                 if ($e.Desc) {
-                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-WrappedDesc -Text $e.Desc -Width 76 -Joiner "$Nl    ")"
+                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-WrappedDesc -Text $e.Desc -Width 96 -Joiner "$Nl    ")"
                 } else {
                     $text = "$label. $($e.Title) ($($e.Id))"
                 }
