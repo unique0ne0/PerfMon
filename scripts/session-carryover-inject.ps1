@@ -476,14 +476,13 @@ function Format-PendingList {
             $inSec = @($g.Entries | Where-Object { $_.Section -eq $sec })
             if ($inSec.Count -eq 0) { continue }
             # 구역 제목 앞 빈 줄 1개(사용자 지시 2026-12-01 — 첫 == 줄 아래 빈 줄도 이것으로 생긴다)
-            [void]$blocks.Add(@{ Text = "$Nl**[$sec]**"; IsEntry = $false; Lane = $null })
+            [void]$blocks.Add(@{ Text = "$Nl[$sec]"; IsEntry = $false; Lane = $null })
             foreach ($e in $inSec) {
                 # 개선후보는 미결 목록 번호와 섞이지 않게 z1, z2… 로 따로 센다(`a`는 사용자 전용 식별 문자, 2026-12-01)(개선후보는 항상 미분류 블록).
-                # 숫자 뒤 '\.' = 마크다운 번호 목록 해석 방지(목록이 되면 제목·요약 사이 빈 줄·들여쓰기가 생긴다, 2026-12-01)
-                if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n\" }
+                # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
+                if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
                 if ($e.Desc) {
-                    # 제목 줄 끝 공백 2칸 = 마크다운 강제 줄바꿈(없으면 VSCode가 요약을 제목 줄에 이어 붙여 렌더링한다)
-                    $text = "$label. $($e.Title) ($($e.Id))  $Nl    $($e.Desc)"
+                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $($e.Desc)"
                 } else {
                     $text = "$label. $($e.Title) ($($e.Id))"
                 }
@@ -609,7 +608,7 @@ function Get-CarryoverDisplayInstruction {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append($nl)
     [void]$sb.Append('=== 처리 대기 목록 표시 지시 ==='); [void]$sb.Append($nl)
-    [void]$sb.Append('이 클라이언트(VSCode 확장)는 SessionStart의 사용자 표시 메시지를 보여 주지 못한다. 세션 첫 응답에서 반드시, 아래 처리 대기 목록을 요약·변형 없이 원문 그대로(각 제목 줄 끝의 공백 2칸 포함 — 요약이 다음 줄로 내려가게 하는 줄바꿈이다) 사용자에게 보여 주고, 이어서 /0 명령(0.md)의 후미 규칙대로 파이프라인 줄·[차기권장우선순위]·개선후보 안내를 덧붙인 뒤(파이프라인 줄은 0.md의 pipeline-settings.ps1 명령으로 받는다) 사용자의 요청에 답한다. 전역 지침(응답 시각 접두, 한국어 존댓말)은 그대로 적용하고, 시각 접두는 응답 맨 앞에 둔다.'); [void]$sb.Append($nl)
+    [void]$sb.Append('이 클라이언트(VSCode 확장)는 SessionStart의 사용자 표시 메시지를 보여 주지 못한다. 세션 첫 응답에서 반드시, 아래 처리 대기 목록을 요약·변형 없이 원문 그대로 ```text 코드 블록 안에 넣어(마크다운 렌더링으로 간격이 바뀌지 않게) 사용자에게 보여 주고, 이어서 /0 명령(0.md)의 후미 규칙대로 파이프라인 줄·[차기권장우선순위]·개선후보 안내를 덧붙인 뒤(파이프라인 줄은 0.md의 pipeline-settings.ps1 명령으로 받는다) 사용자의 요청에 답한다. 전역 지침(응답 시각 접두, 한국어 존댓말)은 그대로 적용하고, 시각 접두는 응답 맨 앞에 둔다.'); [void]$sb.Append($nl)
     [void]$sb.Append($PendingMessage); [void]$sb.Append($nl)
     [void]$sb.Append('=== End 처리 대기 목록 표시 지시 ==='); [void]$sb.Append($nl)
     return $sb.ToString()
