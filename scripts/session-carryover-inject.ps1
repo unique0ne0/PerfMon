@@ -509,7 +509,7 @@ function Format-PendingList {
             # 구역 제목 앞 빈 줄 1개(사용자 지시 2026-12-01 — 첫 == 줄 아래 빈 줄도 이것으로 생긴다)
             [void]$blocks.Add(@{ Text = "$Nl[$sec]"; IsEntry = $false; Lane = $null })
             foreach ($e in $inSec) {
-                # 개선후보는 미결 목록 번호와 섞이지 않게 z1, z2… 로 따로 센다(`a`는 사용자 전용 식별 문자, 2026-12-01)(개선후보는 항상 미분류 블록).
+                # 개선후보는 미결 목록 번호와 섞이지 않게 z1, z2… 로 따로 센다(`z`는 개선후보 전용 시스템 부호 — 전역 7항)(개선후보는 항상 미분류 블록).
                 # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
                 if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
                 if ($e.Desc) {
