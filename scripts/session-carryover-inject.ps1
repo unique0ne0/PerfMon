@@ -439,6 +439,37 @@ function Get-PendingEntries {
     return [pscustomobject]@{ Entries = $ordered; LaneLine = $laneLine; GroupByLane = $groupByLane }
 }
 
+function Get-DisplayWidth([string]$Text) {
+    # 동아시아 전각(한글·CJK·전각 기호)은 2칸, 나머지는 1칸으로 센다.
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2E80 -and $c -le 0xA4CF) -or ($c -ge 0xAC00 -and $c -le 0xD7A3) -or ($c -ge 0xF900 -and $c -le 0xFAFF) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
+    }
+    return $w
+}
+
+function Format-WrappedDesc {
+    # 요약을 표시 폭 Width칸 단위로 줄바꿈한다(```text 블록은 자동 줄바꿈이 없어 횡스크롤이 생긴다, 2026-12-02 사용자 지시).
+    # 공백에서 우선 끊고, 한 단어가 폭을 넘으면 글자 단위로 끊는다.  내용은 자르지 않는다.
+    param([string]$Text, [int]$Width, [string]$Joiner)
+    $lines = New-Object System.Collections.ArrayList
+    $cur = ''
+    foreach ($word in ($Text -split ' ')) {
+        $candidate = if ($cur) { "$cur $word" } else { $word }
+        if ((Get-DisplayWidth $candidate) -le $Width) { $cur = $candidate; continue }
+        if ($cur) { [void]$lines.Add($cur); $cur = '' }
+        while ((Get-DisplayWidth $word) -gt $Width) {
+            $piece = ''
+            foreach ($ch in $word.ToCharArray()) { if ((Get-DisplayWidth "$piece$ch") -gt $Width) { break }; $piece += $ch }
+            [void]$lines.Add($piece); $word = $word.Substring($piece.Length)
+        }
+        $cur = $word
+    }
+    if ($cur) { [void]$lines.Add($cur) }
+    return ($lines -join $Joiner)
+}
+
 function Format-PendingList {
     # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 통번호 목록으로 만든다.  요약은 자르지 않는다.  MaxBytes > 0이면 줄 단위로만 자르고
     # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null(레인 줄만 있는 경우는
@@ -482,7 +513,7 @@ function Format-PendingList {
                 # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
                 if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
                 if ($e.Desc) {
-                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $($e.Desc)"
+                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-WrappedDesc -Text $e.Desc -Width 76 -Joiner "$Nl    ")"
                 } else {
                     $text = "$label. $($e.Title) ($($e.Id))"
                 }
