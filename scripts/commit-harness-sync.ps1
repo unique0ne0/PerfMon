@@ -80,6 +80,34 @@ function Invoke-GitQuiet {
     }
 }
 
+# 이전 실행이 커밋만 하고 push하지 않아 upstream보다 앞선 하네스 동기화 커밋을 push한다
+# (2026-12-02 — 새 커밋이 없으면 push 분기에 도달하지 않아 하류가 ahead로 남던 문제).
+# 앞선 커밋이 전부 하네스 동기화 커밋일 때만 push한다 — 사용자의 미push 작업은 건드리지 않는다.
+# 반환: $null(대상 아님) | 'pushed' | 'mixed'(사용자 커밋 섞임 — 건너뜀). push 실패는 throw.
+function Push-PendingHarnessCommits {
+    param([Parameter(Mandatory)][string]$ProjRoot)
+    if (-not [bool](Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('remote'))) { return $null }
+    $subjects = @(Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('log', '--format=%s', '@{u}..HEAD'))
+    if ($LASTEXITCODE -ne 0 -or $subjects.Count -eq 0) { return $null }
+    if (@($subjects | Where-Object { $_ -notmatch '^chore\(harness\): sync harness assets' }).Count -gt 0) { return 'mixed' }
+    Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('push') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "git push 실패 (exit $LASTEXITCODE)" }
+    return 'pushed'
+}
+
+function Add-PendingPushResult {
+    param([Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][string]$ProjRoot)
+    try {
+        switch (Push-PendingHarnessCommits -ProjRoot $ProjRoot) {
+            'pushed' { $Entry.Status = 'committed'; $Entry.Detail = "$($Entry.Detail) — 밀려 있던 하네스 커밋 푸시 완료" }
+            'mixed'  { $Entry.Detail = "$($Entry.Detail) — upstream보다 앞선 커밋에 하네스 외 커밋이 섞여 푸시 생략(수동 확인)" }
+        }
+    } catch {
+        $Entry.Status = 'error'
+        $Entry.Detail = $_.Exception.Message
+    }
+}
+
 # ── CFG088: .gitattributes 하네스 블록 변경 감지 ───────────────────────────────
 # sync-configs.ps1 의 Set-HarnessGitAttributes(L195 부근)가 하류 .gitattributes 에
 # `# BEGIN/END harness-generated` 블록을 갱신하지만, 이 스크립트는 scripts/ 자산만
@@ -365,6 +393,7 @@ foreach ($proj in $targets) {
             $entry.Status = 'nothing-to-commit'
             $entry.Detail = '하네스 자산에 변경 없음'
         }
+        if ($PushTargets -and -not $DryRun) { Add-PendingPushResult -Entry $entry -ProjRoot $proj }
         $results += $entry
         continue
     }
@@ -376,6 +405,7 @@ foreach ($proj in $targets) {
     if ($commitPaths.Count -eq 0) {
         $entry.Status = 'skipped-unrelated-only'
         $entry.Detail = if ($gaWarning) { "하네스 자산은 최신(커밋할 변경 없음), 무관한 파일만 변경됨 — $gaWarning" } else { '하네스 자산은 최신(커밋할 변경 없음), 무관한 파일만 변경됨' }
+        if ($PushTargets -and -not $DryRun) { Add-PendingPushResult -Entry $entry -ProjRoot $proj }
         $results += $entry
         continue
     }
