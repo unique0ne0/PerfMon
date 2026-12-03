@@ -375,6 +375,82 @@ function Validate-QaVerdict {
 # ④ QA verdict 게이트: 이번 실행에서 새로 쓴 verdict가 pass일 때만 ⑤ 진행.
 # CFG066: Validate-QaVerdict로 판정 내용의 모순·일치성까지 검증한다.
 
+# CFG131: Integration 성공 판정 게이트 — 순수 함수(전역 상태·로그 없이 경로만 입력).
+# verify 통과만으로 ⑤를 성공 처리하면, Integration이 blocked를 선언해도 하네스가 ⑤ 체크·아카이브·
+# 완료 커밋을 진행한다(SOMT SM001/SM005 재현). 이번 attempt에서 새로 쓴 verdict의 verdict='pass'가
+# 완료 정리의 필요 조건이다. 판정 순서: missing → stale → parse/verdict(스펙 P2).
+# P3: verdict=pass라도 이번 attempt에서 갱신된 findings의 high/critical(RESOLVED/OBSERVED,
+# fixedInQa=false)은 차단하지 않고 WARN만 남긴다 — Integration이 직접 고친 결함도 findings에 남기 때문.
+# 반환: @{ Pass; Reason; Warnings }
+function Test-IntegrationVerdictGate {
+    param(
+        [string]$VerdictPath,
+        [string]$FindingsPath,
+        [datetime]$StartedAt
+    )
+    $warnings = @()
+    if ([string]::IsNullOrWhiteSpace($VerdictPath) -or -not (Test-Path -LiteralPath $VerdictPath)) {
+        return @{ Pass = $false; Reason = "missing: integration verdict file not found ($VerdictPath)"; Warnings = $warnings }
+    }
+    $verdictItem = $null
+    try { $verdictItem = Get-Item -LiteralPath $VerdictPath -ErrorAction Stop } catch {
+        return @{ Pass = $false; Reason = "missing: integration verdict unreadable ($VerdictPath): $($_.Exception.Message)"; Warnings = $warnings }
+    }
+    # R1: 신선도는 성공 attempt의 시작 시각을 UTC로 비교한다(LastWriteTime Kind 혼용 9시간 오차 방지).
+    if ($StartedAt -ne [datetime]::MinValue) {
+        $writtenUtc = $verdictItem.LastWriteTimeUtc
+        $startedUtc = $StartedAt.ToUniversalTime()
+        if ($writtenUtc -lt $startedUtc) {
+            return @{ Pass = $false; Reason = "stale: integration verdict is older than attempt start ($($writtenUtc.ToString('o')) < $($startedUtc.ToString('o')))"; Warnings = $warnings }
+        }
+    }
+    $verdictObj = $null
+    try {
+        $verdictObj = Get-Content -LiteralPath $VerdictPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return @{ Pass = $false; Reason = "invalid: integration verdict JSON unreadable: $($_.Exception.Message)"; Warnings = $warnings }
+    }
+    if ($null -eq $verdictObj -or $verdictObj -isnot [pscustomobject] -or ($verdictObj.PSObject.Properties.Name -notcontains 'verdict')) {
+        return @{ Pass = $false; Reason = 'invalid: integration verdict JSON is empty or missing verdict field'; Warnings = $warnings }
+    }
+    $verdictValue = [string]$verdictObj.verdict
+    $reasonText = [string]$verdictObj.reason
+    if ($verdictValue -ne 'pass') {
+        $detail = if ([string]::IsNullOrWhiteSpace($reasonText)) { '' } else { ": $reasonText" }
+        return @{ Pass = $false; Reason = "blocked: verdict=$verdictValue$detail"; Warnings = $warnings }
+    }
+    # P3 보조 근거 — findings 파일도 이번 attempt에서 갱신된 것만 본다.
+    if (-not [string]::IsNullOrWhiteSpace($FindingsPath) -and (Test-Path -LiteralPath $FindingsPath)) {
+        try {
+            $findingsItem = Get-Item -LiteralPath $FindingsPath -ErrorAction Stop
+            $findingsFresh = $true
+            if ($StartedAt -ne [datetime]::MinValue) { $findingsFresh = $findingsItem.LastWriteTimeUtc -ge $StartedAt.ToUniversalTime() }
+            if ($findingsFresh) {
+                $findingsObj = Get-Content -LiteralPath $FindingsPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $ids = @()
+                foreach ($f in @($findingsObj.findings)) {
+                    if ($null -eq $f) { continue }
+                    $sev = ([string]$f.severity).Trim().ToLowerInvariant()
+                    $tier = ([string]$f.confidenceTier).Trim().ToUpperInvariant()
+                    if (($sev -ne 'high' -and $sev -ne 'critical') -or ($tier -ne 'RESOLVED' -and $tier -ne 'OBSERVED')) { continue }
+                    $fixedInQa = $false
+                    if ($f.fixedInQa -is [bool]) { $fixedInQa = [bool]$f.fixedInQa }
+                    else { $fixedInQa = ((([string]$f.fixedInQa).Trim()).ToLowerInvariant() -eq 'true') }
+                    if (-not $fixedInQa) {
+                        $fid = ([string]$f.id).Trim()
+                        if ([string]::IsNullOrWhiteSpace($fid)) { $fid = '(no-id)' }
+                        $ids += $fid
+                    }
+                }
+                if ($ids.Count -gt 0) {
+                    $warnings += "⚠️ Integration이 수정했는지 확인 필요: $($ids -join ', ')"
+                }
+            }
+        } catch { }
+    }
+    return @{ Pass = $true; Reason = 'pass'; Warnings = $warnings }
+}
+
 function Test-QaVerdict {
     param([object]$QaDispatchedAt, [int]$ExpectedCycle = -1, [string]$SealReason, $AbnormalExitCode)
     $rel = $StageConfig['qa'].VerdictFile

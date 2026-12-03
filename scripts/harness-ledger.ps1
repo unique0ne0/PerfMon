@@ -373,6 +373,8 @@ function Write-ChainSummary {
         [object]$TreeBefore,
         [object]$TreeAfter,
         [object]$QaVerdict,
+        # CFG131: integration verdict 요약(선택). 기존 호출부는 이 인자를 넘기지 않아도 된다.
+        [object]$IntegrationVerdict,
         # CFG121: reason(선택) — 프리플라이트 verify 실패 등 단계 시작 전 중단 사유 문자열.
         # localOverrides(추가 필드, 없으면 빈 배열) — model-profiles.local.json 오버레이 적용 내역.
         [string]$Reason,
@@ -391,6 +393,7 @@ function Write-ChainSummary {
         elapsedSeconds = [math]::Round(((Get-Date) - $StartedAt).TotalSeconds, 1)
         stages = @($Stages)
         qaVerdict = $QaVerdict
+        integrationVerdict = $IntegrationVerdict
         pipelineStatus = @{ before = $PipelineBefore; after = $PipelineAfter }
         tree = @{ before = $TreeBefore; after = $TreeAfter; changedFileCount = if ($TreeAfter -and $TreeAfter.Dirty) { @(($TreeAfter.Dirty -split "`r?`n") | Where-Object { $_ }).Count } else { 0 }; fingerprintComparable = [bool]($TreeBefore -and $TreeAfter -and $TreeBefore.FingerprintOk -and $TreeAfter.FingerprintOk) }
         warnings = @($Warnings)

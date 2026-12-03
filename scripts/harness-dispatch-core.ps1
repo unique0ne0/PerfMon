@@ -1211,6 +1211,21 @@ function Clear-QaArtifacts {
     return (Get-Date)
 }
 
+# CFG131(R7): Integration 착수 전 이전 verdict를 지운다 — 옛 pass가 이번 attempt의 성공 근거로
+# 재사용되거나, hang 폴백 보고서(New-StageReportFallback)가 시작 이전 verdict를 읽지 않도록 한다.
+# 판정 함수의 stale 검사는 단위 테스트로 유지한다.
+function Clear-IntegrationVerdict {
+    param([hashtable]$Config)
+    if ($null -eq $Config -or -not $Config.ContainsKey('VerdictFile')) { return }
+    $rel = [string]$Config.VerdictFile
+    if ([string]::IsNullOrWhiteSpace($rel)) { return }
+    $abs = Resolve-RepoPath $rel
+    if (Test-Path -LiteralPath $abs) {
+        Remove-Item -LiteralPath $abs -Force
+        Write-Log "이전 실행 산출물 삭제: $rel" INFO
+    }
+}
+
 function Invoke-StagePreflightGate {
     param([string]$Stage, [hashtable]$config, $Cycle, [string]$LogRel, $qaDispatchedAt)
 
@@ -1551,6 +1566,7 @@ function Dispatch-Stage {
         $basePrompt = "$basePrompt $bomWriteInstruction"
     }
     $qaDispatchedAt = Clear-QaArtifacts -Stage $Stage -Config $config
+    if ($Stage -eq 'integration') { Clear-IntegrationVerdict -Config $config }
     Invoke-SessionHealthCheck -Stage $Stage
     $preflight = Invoke-StagePreflightGate -Stage $Stage -config $config -Cycle $cycle -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
     if ($preflight.Abort) {
@@ -1574,6 +1590,10 @@ function Dispatch-Stage {
     $logicalAbsoluteDeadline = $logicalStartedAt.AddMinutes($logicalHardLimit * 3)
     $continuationCount = 0
     $exit = $null; $outcome = $null; $attemptFailures = @()
+    # CFG131(R1): 성공으로 끝난 마지막 attempt의 시작 시각 — integration verdict 신선도 기준.
+    $lastAttemptStartedAt = $null
+    # CFG131(INT-001): 게이트에 닿기 전 실패한 경우에도 체인 요약 폴백이 verdict 신선도를 판정할 수 있게 노출한다.
+    $script:LastStageAttemptStartedAt = $null
     $modelIndex = 0; $attemptNumber = 0; $previousAttemptModel = $null; $lastDeterministicSig = $null; $consecutiveDeterministicCount = 0
     # CFG097: 오염 복원 재시도 정책 — 같은 모델 최대 2회, 총 3회 도달 시 사람 개입 마커.
     $pollutionTotal = 0
@@ -1635,6 +1655,7 @@ function Dispatch-Stage {
             $attemptLog = Get-AttemptLogPath -LogFile $logRel -CycleNumber $cycle.Id -AttemptNumber $attemptNumber
             Write-Log "시도 로그: $attemptLog (latest: $logRel)" INFO
             $attemptResult = Invoke-ModelAttempt -Stage $Stage -Config $config -ToolCmd $toolCmd -AttemptLog $attemptLog -LatestLog $logRel -Cycle $cycle.Id -Model $model
+            if ($null -ne $attemptResult.AttemptStartedAt) { $lastAttemptStartedAt = $attemptResult.AttemptStartedAt; $script:LastStageAttemptStartedAt = $attemptResult.AttemptStartedAt }
             $exit = $attemptResult.ExitCode
             $outcome = Classify-AttemptFailure -Attempt $attemptResult -Before $before -AttemptLog $attemptLog
             if ($Stage -eq 'impl' -and (Get-Command Update-ProviderHealth -ErrorAction SilentlyContinue)) { Update-ProviderHealth -Model $model -Outcome $outcome -AttemptLog $attemptLog }
@@ -1784,7 +1805,49 @@ function Dispatch-Stage {
         if ($verifyResult.Retried) { $failReason = "$failReason (auto-retry also failed)" }
         Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
         Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
-        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id }
+        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null }
+    }
+
+    # CFG131(P2): verify를 통과했어도 Integration은 이번 attempt에서 새로 쓴 verdict='pass'가 있어야
+    # 성공이다. 차단되면 Success=$false를 반환해 호출부가 ⑤ 자동 체크·라우터 갱신(완료 정리)을 하지 않는다.
+    $integrationVerdict = $null
+    if ($Stage -eq 'integration') {
+        $gateStartedAt = $logicalStartedAt
+        if ($null -ne $lastAttemptStartedAt) {
+            $gateStartedAt = $lastAttemptStartedAt
+        } else {
+            Write-Log '⚠️ [integration] attempt 시작 시각을 확보하지 못해 논리 시작 시각으로 verdict 신선도를 판정합니다' WARN
+        }
+        $verdictRel = if ($config.ContainsKey('VerdictFile')) { [string]$config.VerdictFile } else { '' }
+        $findingsRel = if ($config.ContainsKey('FindingsFile')) { [string]$config.FindingsFile } else { '' }
+        $verdictAbs = if ([string]::IsNullOrWhiteSpace($verdictRel)) { '' } else { Resolve-RepoPath $verdictRel }
+        $findingsAbs = if ([string]::IsNullOrWhiteSpace($findingsRel)) { '' } else { Resolve-RepoPath $findingsRel }
+        $gate = Test-IntegrationVerdictGate -VerdictPath $verdictAbs -FindingsPath $findingsAbs -StartedAt $gateStartedAt
+        foreach ($gateWarning in @($gate.Warnings)) { if ($gateWarning) { Write-Log $gateWarning WARN } }
+        $integrationVerdict = @{ verdict = $null; reason = [string]$gate.Reason; fresh = $false }
+        if (-not [string]::IsNullOrWhiteSpace($verdictAbs) -and (Test-Path -LiteralPath $verdictAbs)) {
+            $isVerdictFresh = $false
+            try {
+                $verdictItem = Get-Item -LiteralPath $verdictAbs -ErrorAction Stop
+                $isVerdictFresh = ($gateStartedAt -eq [datetime]::MinValue) -or ($verdictItem.LastWriteTimeUtc -ge $gateStartedAt.ToUniversalTime())
+                $verdictObj = Get-Content -LiteralPath $verdictAbs -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if ($null -ne $verdictObj -and $verdictObj -is [pscustomobject]) {
+                    $verdictReason = if (-not $isVerdictFresh) { [string]$gate.Reason } elseif (-not [string]::IsNullOrWhiteSpace([string]$verdictObj.reason)) { [string]$verdictObj.reason } else { [string]$gate.Reason }
+                    $integrationVerdict = @{ verdict = [string]$verdictObj.verdict; reason = $verdictReason; fresh = $isVerdictFresh }
+                } else {
+                    $integrationVerdict = @{ verdict = $null; reason = [string]$gate.Reason; fresh = $isVerdictFresh }
+                }
+            } catch {
+                $integrationVerdict = @{ verdict = $null; reason = [string]$gate.Reason; fresh = $isVerdictFresh }
+            }
+        }
+        if (-not $gate.Pass) {
+            $failReason = "integration verdict blocked: $($gate.Reason)"
+            Write-Log "⛔ [integration] Integration verdict 미통과 — 완료 정리 금지 ($($gate.Reason))" ERROR
+            Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
+            Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
+            return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true }
+        }
     }
 
     # CFG017: 이전 승인 대기 상태가 fresh cycle 성공 시 resolved로 해소된다 (qa는 verdict 통과 후 별도 해소).
@@ -1807,7 +1870,7 @@ function Dispatch-Stage {
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
     Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter
-    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode }
+    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict }
 }
 
 function Test-LiveStageActivity {
@@ -1963,7 +2026,27 @@ function Invoke-StageWithLock {
             # 자동 재시도 계기가 될 만한 "실패" 흔적을 남기지 않기 위함이다.
             Write-Log "[$Stage] 승인 대기 — failure 마커 대신 승인 기록이 상태를 나타냅니다 ($($result.ApprovalPath))" INFO
         }
-        else { Write-FailureMarker -Stage $Stage -Reason $result.FailureReason }
+        else {
+            # CFG131(P4): verdict가 blocked/missing/stale이어도 에이전트가 이미 ⑤를 체크했거나 패킷을
+            # archive/로 옮겼을 수 있다. 하네스는 그 산출물을 되돌리지 않는다 — 대신 수동 확인을 남긴다.
+            if ($Stage -eq 'integration') {
+                try {
+                    $postPacket = Resolve-PacketPathForPostProcessing -PacketPath $CheckPipelinePacket
+                    $manualCheck = $false
+                    if ($postPacket -and ($postPacket -ne $CheckPipelinePacket -or $postPacket -match '[/\\]archive[/\\]')) { $manualCheck = $true }
+                    if ($postPacket) {
+                        $CheckPipelinePacket = $postPacket
+                        $postStatus = Get-PacketPipelineStatus -PacketPath $postPacket
+                        $stage5 = @($postStatus.Items | Where-Object { [int]$_.Index -eq 5 -and $_.Checked })
+                        if ($stage5.Count -gt 0) { $manualCheck = $true }
+                    }
+                    if ($manualCheck) {
+                        Write-Log "⚠️ [integration] verdict 미통과인데 ⑤ 체크/아카이브 이동이 이미 됨 — 수동 확인 필요: $postPacket" WARN
+                    }
+                } catch { }
+            }
+            Write-FailureMarker -Stage $Stage -Reason $result.FailureReason
+        }
         return $result
     } catch {
         Write-FailureMarker -Stage $Stage -Reason "예외: $($_.Exception.Message)"
@@ -2463,6 +2546,7 @@ function Invoke-DispatchChain {
         $chainTreeBefore = Get-TreeState
         $gateTier = Get-PacketGateTier -PacketPath $checkPipelinePacket
         $chainQaVerdict = @{ verdict = if ($gateTier -eq 'light') { 'skipped_light_tier' } else { $null }; fresh = $false }
+        $chainIntegrationVerdict = $null
         $chainStages = @()
         $effectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
         $allStages = @('impl','qa','integration')
@@ -2557,14 +2641,37 @@ function Invoke-DispatchChain {
                 Write-Log '📌 [integration] QA verdict pass — 자동 연쇄 진행. 완료 정리는 검증 통과 후에만 허용' INFO
             }
             $result = Invoke-StageWithLock -Stage $stage -PromptOverride '' -CheckPipelineBefore ($stage -eq 'impl') -CheckPipelinePacket $checkPipelinePacket
-            if ($stage -eq 'integration' -and $result.Success) {
-                # CFG105: 완료 정리가 패킷을 archive/로 옮긴 뒤 체인 요약(pipelineStatus.after)이 빈
-                # 목록이 되지 않도록 경로를 재해석한다.
+            if ($stage -eq 'integration' -and -not $DryRun) {
+                # CFG105/CFG131: 완료 정리가 패킷을 archive/로 옮겼거나 verdict 차단으로 실패한 경우에도
+                # 체인 요약(pipelineStatus.after)과 P4 경고가 같은 패킷을 찾도록 성공·실패 무관하게 재해석한다.
                 $checkPipelinePacket = Resolve-PacketPathForPostProcessing -PacketPath $checkPipelinePacket
             }
-            $chainStages += [ordered]@{ stage = $stage; success = [bool]$result.Success; failureReason = $result.FailureReason; verifyPassed = [bool]$result.Success; logPath = $StageConfig[$stage].LogFile }
+            $verifyPassedValue = [bool]$result.Success
+            if ($result -is [System.Collections.IDictionary] -and $result.Contains('VerifyPassed') -and $null -ne $result['VerifyPassed']) {
+                $verifyPassedValue = [bool]$result['VerifyPassed']
+            }
+            $chainStages += [ordered]@{ stage = $stage; success = [bool]$result.Success; failureReason = $result.FailureReason; verifyPassed = $verifyPassedValue; logPath = $StageConfig[$stage].LogFile }
+            if ($stage -eq 'integration') {
+                $chainIntegrationVerdict = $null
+                if ($result -is [System.Collections.IDictionary] -and $result.Contains('IntegrationVerdict')) { $chainIntegrationVerdict = $result['IntegrationVerdict'] }
+                if ($null -eq $chainIntegrationVerdict -and -not $DryRun -and $result -is [System.Collections.IDictionary] -and $result.Contains('CycleId') -and $null -ne $result['CycleId']) {
+                    try {
+                        $ivPath = Resolve-RepoPath ($StageConfig['integration'].VerdictFile)
+                        if (Test-Path -LiteralPath $ivPath) {
+                            $ivJson = Get-Content -LiteralPath $ivPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                            # CFG131(INT-001): 마지막 attempt 시작 이후에 쓴 파일만 fresh. 시작 시각을 모르면 확인 불가 → false.
+                            $ivFresh = $false
+                            if ($null -ne $script:LastStageAttemptStartedAt) {
+                                $ivFresh = ((Get-Item -LiteralPath $ivPath).LastWriteTimeUtc -ge ([datetime]$script:LastStageAttemptStartedAt).ToUniversalTime())
+                            }
+                            $chainIntegrationVerdict = @{ verdict = [string]$ivJson.verdict; reason = [string]$ivJson.reason; fresh = $ivFresh }
+                        }
+                    } catch { }
+                }
+            }
             if (-not $result.Success) {
-                $chainState = if ($result.Outcome -eq 'approval_required') { 'approval_required' } else { 'failed' }
+                $integrationBlocked = ($stage -eq 'integration' -and $result -is [System.Collections.IDictionary] -and $result.Contains('IntegrationVerdictBlocked') -and $result['IntegrationVerdictBlocked'])
+                $chainState = if ($result.Outcome -eq 'approval_required') { 'approval_required' } elseif ($integrationBlocked) { 'blocked' } else { 'failed' }
                 $chainWarnings = if ($result.Outcome -eq 'approval_required') { @("승인 대기 — 기록: $($result.ApprovalPath)") } else { @($result.FailureReason) }
                 if ($stage -eq 'qa') {
                     try {
@@ -2575,7 +2682,7 @@ function Invoke-DispatchChain {
                         }
                     } catch { }
                 }
-                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                 Write-Log "❌ [$stage] 파이프라인 중단 (상태: $chainState, 로그: $($StageConfig[$stage].LogFile))" ERROR
                 return 1
             }
@@ -2590,7 +2697,7 @@ function Invoke-DispatchChain {
                 } catch { }
                 if ($actualQaVerdict) { $chainQaVerdict = $actualQaVerdict }
                 Write-FailureMarker -Stage 'qa' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                 return 1
             }
             if ($stage -eq 'qa') {
@@ -2607,7 +2714,7 @@ function Invoke-DispatchChain {
             if ($stage -eq 'qa' -and -not $DryRun -and $result.CycleId) { Resolve-ApprovalRecords -Stage 'qa' -ResolvingCycle $result.CycleId }
             Start-Sleep -Seconds 2
         }
-        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @() -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @() -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
         Write-Log "🎉 파이프라인 완료 — impl/qa/integration 로그는 $LogDir 참조" SUCCESS
         # CFG105 Done When 2: integration 성공 종료 후 DONE 패킷이 packets/에 남았는지 관찰 경고(비차단).
         if (Get-Command Write-PostChainArchiveWarning -ErrorAction SilentlyContinue) {
