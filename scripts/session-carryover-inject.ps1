@@ -470,8 +470,17 @@ function Format-WrappedDesc {
     return ($lines -join $Joiner)
 }
 
+function Format-OneLineDesc {
+    # 목록에는 요약 한 줄만 보인다(2026-12-04 사용자 지시 — 긴 본문을 여러 줄로 펼치지 않는다, 2026-12-02 dg11 기각을 대체).
+    # 표시 폭 Width칸 안에 들어가면 그대로, 넘치면 단어 경계에서 끊고 '…'를 붙인다.  상세는 인계 파일에 남는다.
+    param([string]$Text, [int]$Width)
+    if ((Get-DisplayWidth $Text) -le $Width) { return $Text }
+    $first = (Format-WrappedDesc -Text $Text -Width ($Width - 1) -Joiner "`n") -split "`n" | Select-Object -First 1
+    return ($first.TrimEnd() + '…')
+}
+
 function Format-PendingList {
-    # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 통번호 목록으로 만든다.  요약은 자르지 않는다.  MaxBytes > 0이면 줄 단위로만 자르고
+    # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 한 줄 통번호 목록으로 만든다.  요약은 96칸을 넘으면 '…'로 끊는다(2026-12-04).  MaxBytes > 0이면 줄 단위로만 자르고
     # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null(레인 줄만 있는 경우는
     # 호출자가 처리한다).  LaneLine이 있으면 목록 첫 줄에 그대로 둔다.
     # CFG130: -GroupByLane(전체 보기 전용)이고 shared가 아닌 레인 항목이 1건 이상일 때만
@@ -513,7 +522,7 @@ function Format-PendingList {
                 # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
                 if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
                 if ($e.Desc) {
-                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-WrappedDesc -Text $e.Desc -Width 96 -Joiner "$Nl    ")"
+                    $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-OneLineDesc -Text $e.Desc -Width 96)"
                 } else {
                     $text = "$label. $($e.Title) ($($e.Id))"
                 }
