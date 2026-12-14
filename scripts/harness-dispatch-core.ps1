@@ -214,15 +214,21 @@ function Get-DirtyRepoFiles {
 function Get-ByteFacts {
     # CFG117: 바이트에서 BOM·SHA256·본문을 한 번에 계산한다(작업트리 파일·HEAD blob 공용).
     # ReadAllText/Get-Content는 BOM을 제거하므로 BOM 증감을 볼 수 없다 — 첫 3바이트를 직접 본다.
+    # CFG134(P1): HasNul — 앞 8000바이트(git과 같은 휴리스틱)에 NUL(0x00)이 있는지. 바이너리 판정 근거.
     param([byte[]]$Bytes)
     if ($null -eq $Bytes) {
-        return @{ Exists = $false; HasBom = $false; Sha256 = $null; Text = ''; Length = 0 }
+        return @{ Exists = $false; HasBom = $false; HasNul = $false; Sha256 = $null; Text = ''; Length = 0 }
     }
     $hasBom = ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $hash = ([System.BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '')
     } finally { $sha.Dispose() }
+    $hasNul = $false
+    $nulLimit = [Math]::Min($Bytes.Length, 8000)
+    for ($nulIdx = 0; $nulIdx -lt $nulLimit; $nulIdx++) {
+        if ($Bytes[$nulIdx] -eq 0) { $hasNul = $true; break }
+    }
     $text = ''
     if ($Bytes.Length -gt 3) {
         $offset = if ($hasBom) { 3 } else { 0 }
@@ -230,13 +236,37 @@ function Get-ByteFacts {
     } elseif (-not $hasBom -and $Bytes.Length -gt 0) {
         $text = [System.Text.Encoding]::UTF8.GetString($Bytes, 0, $Bytes.Length)
     }
-    return @{ Exists = $true; HasBom = $hasBom; Sha256 = $hash; Text = $text; Length = $Bytes.Length }
+    return @{ Exists = $true; HasBom = $hasBom; HasNul = $hasNul; Sha256 = $hash; Text = $text; Length = $Bytes.Length }
+}
+
+function Get-ByteFactFlag {
+    # CFG134(P1): facts 객체에서 bool 플래그(HasNul·IsBinary 등)를 읽는다. 실제 Get-ByteFacts 값은
+    # hashtable이고 회귀 테스트 목 객체는 hashtable·pscustomobject 둘 다 가능하므로 둘 다 지원한다.
+    # 필드가 없으면 $null을 돌려주고 호출부가 "모름"으로 처리한다(R1 — 목 객체 호환).
+    param($Facts, [string]$Name)
+    if ($null -eq $Facts) { return $null }
+    if ($Facts -is [System.Collections.IDictionary]) {
+        if ($Facts.Contains($Name)) { return $Facts[$Name] }
+        return $null
+    }
+    $prop = $Facts.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return $prop.Value }
+    return $null
+}
+
+function Get-ByteFactBool {
+    # CFG134(P1): Get-ByteFactFlag의 bool 정규화. 필드가 없으면 $null, 문자열이면 'true' 비교.
+    param($Facts, [string]$Name)
+    $raw = Get-ByteFactFlag -Facts $Facts -Name $Name
+    if ($null -eq $raw) { return $null }
+    if ($raw -is [bool]) { return $raw }
+    return ((([string]$raw).Trim()).ToLowerInvariant() -eq 'true')
 }
 
 function Get-FileByteFacts {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return @{ Exists = $false; HasBom = $false; Sha256 = $null; Text = ''; Length = 0 }
+        return @{ Exists = $false; HasBom = $false; HasNul = $false; Sha256 = $null; Text = ''; Length = 0 }
     }
     return Get-ByteFacts -Bytes ([System.IO.File]::ReadAllBytes($Path))
 }
@@ -282,15 +312,55 @@ function Get-HeadFileByteFacts {
     return Get-ByteFacts -Bytes (Get-HeadBlobBytes -RelPath $RelPath)
 }
 
+# CFG134(P1): 인코딩 오염 판정에서 제외할 알려진 바이너리 확장자. NUL 헤더가 없는 바이너리에 대한
+# 보강이며, .ps1/.md/.json·라우터·패킷 경로(보호 대상)에는 적용하지 않는다(R1). 함수로 제공한다 —
+# 회귀 테스트가 AST로 이 함수만 임포트해도 목록이 따라와야 하기 때문이다(스크립트 스코프 변수 불가).
+function Get-KnownBinaryPollutionExtensions {
+    return @(
+        '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz',
+        '.7z', '.woff', '.woff2', '.ttf', '.otf', '.mp3', '.mp4', '.wav', '.webm', '.exe', '.dll'
+    )
+}
+
 function Test-FileEncodingPollution {
     # 확장자별 BOM 규칙(.ps1 BOM 필수, .md/.json No-BOM)과 U+FFFD·한글 급감 AND '?' 연속 증가를
     # 본다. 한글 급감 단독은 오염이 아니다(정상적인 영문화 편집 오탐 방지).
+    # CFG134(P1/R1): 바이너리 파일(webp·png 등)은 인코딩 오염이 아니다 — 판정은 앞 8000바이트의
+    # NUL 또는 알려진 바이너리 확장자로 하고, 바이너리면 Polluted=$false를 즉시 돌려준다(BH-BL-127:
+    # 바이너리를 U+FFFD 카운트로 오염 오판해 신규 미추적 파일이 quarantine 이동·삭제되는 피해 차단).
+    # 단 .ps1/.md/.json과 라우터·패킷 경로는 보호 대상이라 바이너리 제외를 적용하지 않고, 이
+    # 확장자에서 baseline에 없던 NUL이 새로 생기면 오염 사유('NUL 바이트(UTF-16 의심)')를 추가한다.
+    # U+FFFD·한글 급감·BOM 규칙은 그대로다. HasNul을 모르는 구형 목 객체는 기존 규칙만 적용한다.
     param([string]$RelPath, $Current, $Baseline)
     $reasons = New-Object System.Collections.Generic.List[string]
     if (-not $Current -or -not $Current.Exists) {
         return @{ Polluted = $false; Reasons = @() }
     }
     $ext = [System.IO.Path]::GetExtension($RelPath).ToLowerInvariant()
+    $normalizedRel = ([string]$RelPath -replace '\\', '/')
+    $normalizedRelLower = $normalizedRel.ToLowerInvariant()
+    $protectedPath = ($ext -in @('.ps1', '.md', '.json')) -or
+        $normalizedRelLower.StartsWith('.agents/briefs/handoff-log.md') -or
+        $normalizedRelLower.StartsWith('.agents/briefs/packets/')
+    $curHasNul = Get-ByteFactBool -Facts $Current -Name 'HasNul'
+    if (-not $protectedPath) {
+        $isBinary = Get-ByteFactBool -Facts $Current -Name 'IsBinary'
+        if ($null -eq $isBinary) {
+            if ($curHasNul -eq $true) { $isBinary = $true }
+            elseif ((Get-KnownBinaryPollutionExtensions) -contains $ext) { $isBinary = $true }
+            else { $isBinary = $false }
+        }
+        if ($isBinary) {
+            # CFG134(P1): 바이너리는 UTF-8 디코드 시 U+FFFD가 생기는 게 정상이므로 오염 아님.
+            return @{ Polluted = $false; Reasons = @() }
+        }
+    }
+    $baseHasNul = Get-ByteFactBool -Facts $Baseline -Name 'HasNul'
+    if ($curHasNul -eq $true -and -not ($baseHasNul -eq $true)) {
+        # R1: 보호 확장자에서 새로 생긴 NUL은 UTF-16 오염 의심 사유다(보호 밖 확장자는 위에서
+        # 바이너리로 분기되므로 사실상 보호 경로만 여기에 온다).
+        $reasons.Add('NUL 바이트(UTF-16 의심)')
+    }
     if ($ext -eq '.ps1') {
         # CFG-BL-095: baseline에도 BOM이 없던 파일의 BOM 부재는 오염 사유에서 제외한다(정상 편집 오탐 방지).
         # baseline 없음·0바이트는 신규 파일로 보아 BOM 필수 불변식을 유지한다.
@@ -2082,6 +2152,9 @@ function Resolve-DispatchPlan {
         [Parameter(Mandatory=$false)][switch]$ResealQaVerdict,
         # CFG091(CFG-BL-071 (b)): 최초 봉인이 누락된 유효 QA verdict를 사후 봉인하는 관리자 액션.
         [Parameter(Mandatory=$false)][switch]$SealQaVerdict,
+        # CFG134(P4/R6): QA verdict=blocked를 사용자 결정으로 해제하는 사람 전용 관리자 액션.
+        # -Reason 필수. 구현·QA 에이전트 프롬프트에 안내하지 않는다.
+        [Parameter(Mandatory=$false)][switch]$AcceptBlockedQaVerdict,
         # CFG093(CFG-BL-074): 사람이 설정하는 공급자 쿨다운 관리자 액션.
         [Parameter(Mandatory=$false)][switch]$MarkProviderCooldown,
         [Parameter(Mandatory=$false)][switch]$ClearProviderCooldown,
@@ -2093,6 +2166,35 @@ function Resolve-DispatchPlan {
         [Parameter(Mandatory=$false)][string]$ProfileModule,
         [Parameter(Mandatory=$false)][string]$ProfileConfigPath
     )
+
+    # ── CFG134(P4/R6): QA blocked verdict 사용자 해제 (실행 대신 관리자 액션) ──
+    # 다른 관리자 스위치 분기보다 먼저 평가해야 -ResealQaVerdict 등과의 조합이 조용히 타 스위치를
+    # 실행(exit 0)하지 않고 fail-closed(exit 1)로 차단된다.
+    if ($AcceptBlockedQaVerdict) {
+        if ($Chain) {
+            Write-Log '오류: -AcceptBlockedQaVerdict는 -Chain과 함께 사용할 수 없습니다 — 해제 후 -Chain 재개는 별도 호출로 합니다.' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'AcceptBlockedQaVerdict cannot be combined with Chain' }
+        }
+        if ($ChallengeReview) {
+            Write-Log '오류: -AcceptBlockedQaVerdict는 -ChallengeReview와 함께 사용할 수 없습니다.' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'AcceptBlockedQaVerdict cannot be combined with ChallengeReview' }
+        }
+        if ($ResealQaVerdict -or $SealQaVerdict -or $ManualComplete -or $ManualAbort -or $MarkProviderCooldown -or $ClearProviderCooldown -or $ResetStageLedger) {
+            Write-Log '오류: -AcceptBlockedQaVerdict는 다른 관리자 액션 스위치와 조합할 수 없습니다.' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'AcceptBlockedQaVerdict cannot be combined with admin-action switches' }
+        }
+        if ($Stage) {
+            # EarlyExit이면 지정한 -Stage 실행이 건너뛰어지므로 조용히 먹히지 않게 fail-closed로 막는다.
+            Write-Log '오류: -AcceptBlockedQaVerdict는 단독으로 사용하세요 (-Stage와 함께 쓰면 실행이 건너뛰어집니다).' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'AcceptBlockedQaVerdict must be used alone (no Stage)' }
+        }
+        if ([string]::IsNullOrWhiteSpace($Reason)) {
+            Write-Log '오류: -AcceptBlockedQaVerdict는 -Reason으로 사용자 결정 원문을 반드시 남기세요 (예: "사용자가 AM4 결정으로 해제 승인").' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'AcceptBlockedQaVerdict requires Reason' }
+        }
+        Validate-TaskId -Id $TaskId
+        return [pscustomobject]@{ EarlyExit = $true; ExitCode = 0; Reason = 'AcceptBlockedQaVerdict requested'; Action = 'acceptBlockedQaVerdict'; ActionReason = $Reason }
+    }
 
     # ── CFG093: 사람이 설정하는 공급자 쿨다운 관리자 액션 (-MarkProviderCooldown / -ClearProviderCooldown) ──
     if ($MarkProviderCooldown -and $ClearProviderCooldown) {
@@ -2227,7 +2329,7 @@ function Resolve-DispatchPlan {
             Write-Log '오류: -ChallengeReview는 -Chain과 함께 사용할 수 없습니다.' ERROR
             return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'ChallengeReview cannot be combined with Chain' }
         }
-        if ($ResealQaVerdict -or $SealQaVerdict -or $ManualComplete -or $ManualAbort -or $MarkProviderCooldown -or $ClearProviderCooldown -or $ResetStageLedger) {
+        if ($ResealQaVerdict -or $SealQaVerdict -or $ManualComplete -or $ManualAbort -or $MarkProviderCooldown -or $ClearProviderCooldown -or $ResetStageLedger -or $AcceptBlockedQaVerdict) {
             Write-Log '오류: -ChallengeReview는 다른 관리자 액션 스위치와 조합할 수 없습니다.' ERROR
             return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'ChallengeReview cannot be combined with admin-action switches' }
         }
@@ -2454,6 +2556,7 @@ function Resolve-DispatchPlan {
         SkipVerdictGate = [bool]$SkipVerdictGate
         SkipPreflightVerify = [bool]$SkipPreflightVerify
         ResealQaVerdict = [bool]$ResealQaVerdict
+        AcceptBlockedQaVerdict = [bool]$AcceptBlockedQaVerdict
         CheckPipelinePacket = $checkPipelinePacket
         LocalOverrides = @($localOverrideList)
         ProfileConfig = $profileConfig
@@ -2465,6 +2568,67 @@ function Resolve-DispatchPlan {
         PlanningAdapter = $planningAdapter
         ImplFirstSlot = $implFirstSlot
     }
+}
+
+# CFG134(R5/P4d): verdict에 기록된 userOverride 요약을 돌려준다(chain-summary qaVerdict 필드용).
+function Get-QaVerdictOverrideSummary {
+    param($VerdictObj)
+    if ($null -eq $VerdictObj -or $VerdictObj.PSObject.Properties.Name -notcontains 'userOverride') { return $null }
+    $uo = $VerdictObj.userOverride
+    if ($null -eq $uo) { return $null }
+    return @{
+        reason = [string]$uo.reason
+        at = [string]$uo.at
+        previousVerdict = [string]$uo.previousVerdict
+    }
+}
+
+# CFG134(P4d/R5): ⑤ Integration 프롬프트에 사용자 해제 사유 한 줄을 덧붙인다. 이미 붙어 있으면
+# 중복하지 않는다. 리터럴 포함 검사(IndexOf Ordinal)를 써서 -Reason에 대괄호(`[AM4]`) 등 와일드카드
+# 문자가 들어 있어도 -notlike 예외 없이 안전하게 덧붙인다. 반환: 덧붙였으면 $true.
+function Add-QaOverrideNoticeToIntegrationPrompt {
+    param($StageConfig)
+    try {
+        if (-not $StageConfig -or -not $StageConfig['qa'] -or -not $StageConfig['integration']) { return $false }
+        $vf = Resolve-RepoPath $StageConfig['qa'].VerdictFile
+        if ([string]::IsNullOrWhiteSpace($vf) -or -not (Test-Path -LiteralPath $vf)) { return $false }
+        $v = Get-Content -LiteralPath $vf -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $v -or [string]$v.verdict -ne 'blocked' -or $v.PSObject.Properties.Name -notcontains 'userOverride' -or $null -eq $v.userOverride) { return $false }
+        $reason = [string]$v.userOverride.reason
+        if ([string]::IsNullOrWhiteSpace($reason)) { return $false }
+        $notice = "QA blocked를 사용자가 해제함: $reason — 이 항목은 차단 사유로 삼지 않는다"
+        $prompt = [string]$StageConfig['integration'].DefaultPrompt
+        if ($prompt.IndexOf($notice, [System.StringComparison]::Ordinal) -lt 0) {
+            $StageConfig['integration'].DefaultPrompt = $prompt + "`n$notice"
+            Write-Log "⚠️ [integration] ⑤ 프롬프트에 QA 사용자 해제 사유를 덧붙였습니다 — $notice" WARN
+            return $true
+        }
+        return $false
+    } catch {
+        Write-Log "⚠️ [integration] QA 사용자 해제 사유를 ⑤ 프롬프트에 덧붙이지 못했습니다: $($_.Exception.Message)" WARN
+        return $false
+    }
+}
+
+# CFG134(R5): qa를 건너뛰고 integration부터 시작하는 체인(또는 단독 ⑤)이 chain 요약을 채울 수 있게
+# verdict 파일을 읽어 qaVerdict 요약(verdict·userOverride)을 구성한다. fresh는 항상 $false다 —
+# 이 경로는 "이번 QA 실행이 막 끝난 것"이 아니므로 CFG085의 신선도 계약을 상속하지 않는다.
+function Get-StaleQaVerdictSummary {
+    param($StageConfig)
+    $summary = $null
+    try {
+        if (-not $StageConfig -or -not $StageConfig['qa']) { return $null }
+        $vfPath = Resolve-RepoPath $StageConfig['qa'].VerdictFile
+        if ([string]::IsNullOrWhiteSpace($vfPath) -or -not (Test-Path -LiteralPath $vfPath)) { return $null }
+        $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $summary = @{
+            verdict = [string]$vfJson.verdict
+            fresh = $false
+            synthetic = [bool]$vfJson.synthetic
+            userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson
+        }
+    } catch { }
+    return $summary
 }
 
 function Invoke-DispatchChain {
@@ -2486,6 +2650,9 @@ function Invoke-DispatchChain {
         }
         if ($Plan.Action -eq 'sealQaVerdict') {
             return (Invoke-QaVerdictSeal -Stage $Plan.ActionStage -ReasonText $Plan.ActionReason)
+        }
+        if ($Plan.Action -eq 'acceptBlockedQaVerdict') {
+            return (Invoke-QaVerdictAcceptBlocked -ReasonText $Plan.ActionReason)
         }
         if ($Plan.Action -eq 'markProviderCooldown') {
             Set-ProviderCooldown -Principal $Plan.ActionPrincipal -Until $Plan.ActionUntil -Reason $Plan.ActionReason
@@ -2632,13 +2799,28 @@ function Invoke-DispatchChain {
             }
             if ($stage -eq 'integration' -and -not $DryRun -and $gateTier -eq 'light') {
                 Write-Log 'ℹ️ 경량 게이트 등급(패킷 선언) — QA verdict 게이트 생략, ⑤ 그대로 진행' INFO
-            } elseif ($stage -eq 'integration' -and -not $DryRun -and -not (Test-QaVerdict -QaDispatchedAt $null)) {
-                Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
-                return 1
+            } else {
+                # CFG134(R5): qa를 건너뛰고 integration부터 시작하는 체인이라면 gate 전에 verdict 파일을
+                # 읽어 qaVerdict 요약(verdict·userOverride)을 채운다 — chain-summary qaVerdict가
+                # null로 남아 override가 기록되지 않는 누수(R5)를 막는다.
+                if ($stage -eq 'integration' -and -not $DryRun -and $null -eq $chainQaVerdict.verdict) {
+                    $staleQaSummary = Get-StaleQaVerdictSummary -StageConfig $StageConfig
+                    if ($null -ne $staleQaSummary) { $chainQaVerdict = $staleQaSummary }
+                }
+                if ($stage -eq 'integration' -and -not $DryRun -and -not (Test-QaVerdict -QaDispatchedAt $null)) {
+                    Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    return 1
+                }
             }
             if ($stage -eq 'integration' -and -not $DryRun) {
-                Write-Log '📌 [integration] QA verdict pass — 자동 연쇄 진행. 완료 정리는 검증 통과 후에만 허용' INFO
+                # CFG134(R6e): 사용자 해제된 blocked는 pass와 같은 개별 로그로 구분해 출력한다.
+                if ($chainQaVerdict -and $chainQaVerdict.userOverride) {
+                    Write-Log "📌 [integration] QA verdict blocked — 사용자 결정으로 해제($($chainQaVerdict.userOverride.reason)) — 자동 연쇄 진행. 완료 정리는 검증 통과 후에만 허용" INFO
+                    $null = Add-QaOverrideNoticeToIntegrationPrompt -StageConfig $StageConfig
+                } else {
+                    Write-Log '📌 [integration] QA verdict pass — 자동 연쇄 진행. 완료 정리는 검증 통과 후에만 허용' INFO
+                }
             }
             $result = Invoke-StageWithLock -Stage $stage -PromptOverride '' -CheckPipelineBefore ($stage -eq 'impl') -CheckPipelinePacket $checkPipelinePacket
             if ($stage -eq 'integration' -and -not $DryRun) {
@@ -2678,7 +2860,7 @@ function Invoke-DispatchChain {
                         $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
                         if (Test-Path -LiteralPath $vfPath) {
                             $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                            $chainQaVerdict = @{ verdict = [string]$vfJson.verdict; reason = [string]$vfJson.reason; fresh = $true; synthetic = [bool]$vfJson.synthetic }
+                            $chainQaVerdict = @{ verdict = [string]$vfJson.verdict; reason = [string]$vfJson.reason; fresh = $true; synthetic = [bool]$vfJson.synthetic; userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson }
                         }
                     } catch { }
                 }
@@ -2692,7 +2874,7 @@ function Invoke-DispatchChain {
                     $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
                     if (Test-Path -LiteralPath $vfPath) {
                         $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                        $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; reason = [string]$vfJson.reason; fresh = $true; synthetic = [bool]$vfJson.synthetic }
+                        $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; reason = [string]$vfJson.reason; fresh = $true; synthetic = [bool]$vfJson.synthetic; userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson }
                     }
                 } catch { }
                 if ($actualQaVerdict) { $chainQaVerdict = $actualQaVerdict }
@@ -2706,7 +2888,7 @@ function Invoke-DispatchChain {
                     $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
                     if (Test-Path -LiteralPath $vfPath) {
                         $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                        $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; fresh = $true; synthetic = [bool]$vfJson.synthetic }
+                        $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; fresh = $true; synthetic = [bool]$vfJson.synthetic; userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson }
                     }
                 } catch { }
                 $chainQaVerdict = if ($actualQaVerdict) { $actualQaVerdict } else { @{ verdict = 'pass'; fresh = $true } }
@@ -2736,17 +2918,34 @@ function Invoke-DispatchChain {
                 $singleStage = $effectiveStage
             }
         }
+        $singlePrompt = $Plan.Prompt
         if ($singleStage -eq 'integration' -and -not $DryRun) {
             if ($Plan.SkipVerdictGate) {
                 Write-Log 'WARNING: -SkipVerdictGate bypasses the standalone integration QA verdict gate.' WARN
             } elseif ((Get-PacketGateTier -PacketPath $checkPipelinePacket) -eq 'light') {
                 Write-Log 'ℹ️ 경량 게이트 등급(패킷 선언) — QA verdict 게이트 생략, ⑤ 그대로 진행' INFO
-            } elseif (-not (Test-QaVerdict -QaDispatchedAt $null)) {
-                Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                return 1
+            } else {
+                if (-not (Test-QaVerdict -QaDispatchedAt $null)) {
+                    Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
+                    return 1
+                }
+                # CFG134(R5): 단독 ⑤는 chain-summary를 쓰지 않으므로 게이트 통과 뒤 blocked 사용자 해제가
+                # 확인된 경우에만 WARN 로그로 남기고 ⑤ 프롬프트(DefaultPrompt 및 명시 -Prompt)에 사유 문구를 덧붙인다.
+                $staleQaSummary = Get-StaleQaVerdictSummary -StageConfig $StageConfig
+                if ($null -ne $staleQaSummary -and $staleQaSummary.verdict -eq 'blocked' -and $staleQaSummary.userOverride -and -not [string]::IsNullOrWhiteSpace([string]$staleQaSummary.userOverride.reason)) {
+                    $overrideReason = [string]$staleQaSummary.userOverride.reason
+                    Write-Log "⚠️ [integration] 단독 ⑤ 실행 — QA verdict blocked를 사용자 결정으로 해제($overrideReason) — chain-summary 미작성 경로" WARN
+                    $null = Add-QaOverrideNoticeToIntegrationPrompt -StageConfig $StageConfig
+                    if (-not [string]::IsNullOrWhiteSpace($singlePrompt)) {
+                        $notice = "QA blocked를 사용자가 해제함: $overrideReason — 이 항목은 차단 사유로 삼지 않는다"
+                        if ($singlePrompt.IndexOf($notice, [System.StringComparison]::Ordinal) -lt 0) {
+                            $singlePrompt = $singlePrompt + "`n$notice"
+                        }
+                    }
+                }
             }
         }
-        $result = Invoke-StageWithLock -Stage $singleStage -PromptOverride $Plan.Prompt -CheckPipelineBefore $true -CheckPipelinePacket $checkPipelinePacket
+        $result = Invoke-StageWithLock -Stage $singleStage -PromptOverride $singlePrompt -CheckPipelineBefore $true -CheckPipelinePacket $checkPipelinePacket
         $ok = $result.Success
         if ($ok -and $singleStage -eq 'qa' -and -not $DryRun) {
             $ok = Test-QaVerdict -QaDispatchedAt $result.QaDispatchedAt -ExpectedCycle $result.CycleId -SealReason $result.SealReason -AbnormalExitCode $result.AbnormalExitCode

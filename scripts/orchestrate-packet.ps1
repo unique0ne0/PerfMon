@@ -74,6 +74,8 @@ function Get-ChainDispositionState {
         QaVerdictValue = $null
         QaVerdictSynthetic = $false
         QaVerdictValid = $false
+        QaVerdictOverridePresent = $false
+        QaVerdictOverrideValid = $false
         QaVerdictReasons = @()
         QaVerdictReadError = $null
         Escalation = $null
@@ -99,6 +101,13 @@ function Get-ChainDispositionState {
             $validation = Validate-QaVerdict -VerdictObj $verdictObj -ExpectedTaskId $TaskId -ExpectedStage 'qa' -ExpectedCycle $selfCycle -SkipWorktreeFingerprint
             $result.QaVerdictValid = [bool]$validation.Valid
             if (-not $validation.Valid) { $result.QaVerdictReasons = @($validation.Reasons) }
+            # CFG134(R6f): userOverride가 있는 blocked verdict는 non_success로 판정하지 않는다.
+            # 감사 파일($LogsDir/$TaskId-qa-override.json)과 cycle·reason 일치까지 확인한다(R2b).
+            if ($verdictObj.PSObject.Properties.Name -contains 'userOverride' -and $null -ne $verdictObj.userOverride) {
+                $result.QaVerdictOverridePresent = $true
+                $overrideState = Test-QaUserOverrideValid -VerdictObj $verdictObj -ExpectedTaskId $TaskId -LogsDir $LogsDir
+                $result.QaVerdictOverrideValid = [bool]$overrideState.Valid
+            }
         } catch {
             # 파일은 있는데 파싱·검증할 수 없으면 성공으로 넘기지 않는다(fail-closed).
             $result.QaVerdictReadError = $_.Exception.Message
@@ -137,6 +146,7 @@ function Get-ChainDispositionState {
         $result.Reason = "chain_summary_$($result.ChainSummary.state)"
         return [pscustomobject]$result
     }
+    $qaBlockedOverridden = $false
     if ($result.QaVerdictPresent) {
         if ($result.QaVerdictReadError) {
             $result.Disposition = 'non_success'
@@ -154,9 +164,15 @@ function Get-ChainDispositionState {
             return [pscustomobject]$result
         }
         if ($result.QaVerdictValue -ne 'pass') {
-            $result.Disposition = 'non_success'
-            $result.Reason = "qa_verdict_$($result.QaVerdictValue)"
-            return [pscustomobject]$result
+            # CFG134(R6f): 사용자 결정으로 해제된(userOverride 유효, 비합성) blocked는 non_success가 아니다.
+            # 단, StageState 검사를 건너뛰지 않고 아래로 통과시켜 ⑤ 실패 등 stage_state 이상을 놓치지 않는다.
+            if ($result.QaVerdictOverridePresent -and $result.QaVerdictOverrideValid -and $result.QaVerdictValue -eq 'blocked' -and -not $result.QaVerdictSynthetic) {
+                $qaBlockedOverridden = $true
+            } else {
+                $result.Disposition = 'non_success'
+                $result.Reason = "qa_verdict_$($result.QaVerdictValue)"
+                return [pscustomobject]$result
+            }
         }
     }
     if ($null -ne $result.StageState -and [string]$result.StageState.state -ne 'completed') {
@@ -165,7 +181,7 @@ function Get-ChainDispositionState {
         return [pscustomobject]$result
     }
     $result.Disposition = 'success'
-    $result.Reason = 'all_sources_agree'
+    $result.Reason = if ($qaBlockedOverridden) { 'qa_verdict_blocked_user_override' } else { 'all_sources_agree' }
     return [pscustomobject]$result
 }
 
@@ -176,7 +192,8 @@ function Get-DriverFailureReason {
     if ($disposition.Disposition -eq 'non_success') {
         if ($disposition.QaVerdictReadError) { return 'qa_verdict_unreadable' }
         if ($disposition.QaVerdictSynthetic -and $disposition.QaVerdictValue -eq 'pass') { return 'qa_synthetic_pass' }
-        if ($disposition.QaVerdictValue -and $disposition.QaVerdictValue -ne 'pass') { return "qa_$($disposition.QaVerdictValue)" }
+        $isValidBlockedOverride = ($disposition.QaVerdictOverridePresent -and $disposition.QaVerdictOverrideValid -and $disposition.QaVerdictValue -eq 'blocked' -and -not $disposition.QaVerdictSynthetic)
+        if ($disposition.QaVerdictValue -and $disposition.QaVerdictValue -ne 'pass' -and -not $isValidBlockedOverride) { return "qa_$($disposition.QaVerdictValue)" }
         if ($disposition.QaVerdictPresent -and -not $disposition.QaVerdictValid) { return 'qa_verdict_invalid' }
         if ($disposition.Reason -like 'stage_state_*') { return $disposition.Reason }
     }

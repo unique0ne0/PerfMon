@@ -451,6 +451,71 @@ function Test-IntegrationVerdictGate {
     return @{ Pass = $true; Reason = 'pass'; Warnings = $warnings }
 }
 
+# CFG134(P3/R4): 자기 패킷(auto-heal 허용 대상) 판정. 세 조건을 모두 만족해야 한다:
+#  (a) 파일명 첫 토큰(($name -split '-')[0])의 Get-NormalizedTaskId가 기대 TaskId와 정확히 일치
+#      (StartsWith 금지 — CFG1과 CFG10 구분), (b) .agents/briefs/packets/ 바로 아래(archive·하위
+#      디렉터리 제외), (c) 실제 존재하는 파일(삭제 D 제외).
+function Test-QaSelfPacketPath {
+    param([string]$TaskId, [string]$ChangedPath)
+    if ([string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($ChangedPath)) { return $false }
+    $norm = [string]$ChangedPath -replace '\\', '/'
+    $prefix = '.agents/briefs/packets/'
+    if (-not $norm.StartsWith($prefix)) { return $false }
+    $name = $norm.Substring($prefix.Length)
+    if ($name -match '/') { return $false }
+    if (-not $name.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase) -or ($name -notlike '*-*.md')) { return $false }
+    $prefixToken = ($name -split '-')[0]
+    if ((Get-NormalizedTaskId -TaskId $prefixToken) -ne (Get-NormalizedTaskId -TaskId $TaskId)) { return $false }
+    $abs = Resolve-RepoPath $norm
+    if ([string]::IsNullOrWhiteSpace($abs) -or -not (Test-Path -LiteralPath $abs -PathType Leaf)) { return $false }
+    return $true
+}
+
+# CFG134(R4c): 자기 패킷의 제어 지문 — Get-RuntimeRoleBinding·Get-PacketScopePaths·
+# Get-PacketGateTier 결과를 정렬·직렬화한 SHA256. 패킷을 찾지 못하면 $null을 돌려주고
+# 호출부는 자기 패킷 변경 허용을 거부한다(fail-closed).
+function Get-QaPacketControlFingerprint {
+    param([string]$TaskId)
+    if ([string]::IsNullOrWhiteSpace($TaskId)) { return $null }
+    $norm = Get-NormalizedTaskId -TaskId $TaskId
+    $packetDir = Resolve-RepoPath '.agents/briefs/packets'
+    if ([string]::IsNullOrWhiteSpace($packetDir) -or -not (Test-Path -LiteralPath $packetDir)) { return $null }
+    $packet = $null
+    foreach ($f in @(Get-ChildItem -LiteralPath $packetDir -File -Filter '*.md' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $prefixToken = ($f.BaseName -split '-')[0]
+        if ((Get-NormalizedTaskId -TaskId $prefixToken) -eq $norm) { $packet = $f; break }
+    }
+    if ($null -eq $packet) { return $null }
+    $parts = New-Object System.Collections.Generic.List[string]
+    try {
+        $binding = Get-RuntimeRoleBinding -PacketPath $packet.FullName
+        if ($null -ne $binding) {
+            foreach ($p in @($binding.PSObject.Properties)) {
+                if ($null -ne $p.Value -and -not [string]::IsNullOrEmpty([string]$p.Value)) {
+                    $parts.Add("binding:$($p.Name)=$($p.Value)")
+                }
+            }
+        }
+    } catch { return $null }
+    try {
+        $scope = Get-PacketScopePaths -PacketPath $packet.FullName
+        if ($null -ne $scope) {
+            $scopeSorted = (@($scope) | Sort-Object) -join '|'
+            $parts.Add('scope:' + $scopeSorted)
+        }
+    } catch { return $null }
+    try {
+        $tier = Get-PacketGateTier -PacketPath $packet.FullName
+        $parts.Add("gateTier:$tier")
+    } catch { return $null }
+    if ($parts.Count -eq 0) { return $null }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '')
+    } finally { $sha.Dispose() }
+}
+
 function Test-QaVerdict {
     param([object]$QaDispatchedAt, [int]$ExpectedCycle = -1, [string]$SealReason, $AbnormalExitCode)
     $rel = $StageConfig['qa'].VerdictFile
@@ -482,6 +547,17 @@ function Test-QaVerdict {
     $verdictObj = Get-Content -LiteralPath $vf -Raw -Encoding UTF8 | ConvertFrom-Json
     $verdictValue = [string]$verdictObj.verdict
 
+    # CFG134(R2a): 방금 끝난 QA 직후($QaDispatchedAt 있음) 봉인 경로에서 verdict에 userOverride가
+    # 이미 있으면 에이전트가 심어 둔 것이다 — QA 실행 중에는 사람 액션이 있을 수 없으므로
+    # fail-closed로 차단한다. 봉인 계열 필드를 어떤 것도 쓰지 않고 즉시 중단한다.
+    $overrideAccepted = $false
+    if ($verdictObj.PSObject.Properties.Name -contains 'userOverride' -and $null -ne $verdictObj.userOverride) {
+        if ($null -ne $QaDispatchedAt) {
+            Write-Log '⚠️ 신규 QA verdict에 userOverride가 이미 있습니다 — QA 실행 중에는 사람 해제 액션이 있을 수 없으므로 fail-closed 차단' ERROR
+            return $false
+        }
+    }
+
     # 현 QA 실행이 막 끝났을 때에만 하네스가 실제 작업 트리 지문을 봉인한다.
     # 기존 산출물(Integration 단독 실행 등)은 절대 보완하지 않아, 오래된 pass를 새 상태에 재사용할 수 없다.
     # CFG082(CFG-BL-054): 봉인 대상은 pass에 한정하지 않는다. Validate-QaVerdict는 verdict 값과 무관하게
@@ -500,6 +576,10 @@ function Test-QaVerdict {
     if ($null -ne $QaDispatchedAt) {
         $treeState = Get-TreeState
         if ($treeState -and $treeState.FingerprintOk) {
+            # CFG134(R4a): 봉인 시 HEAD 커밋과 자기 패킷 제어 지문을 함께 기록한다 — auto-heal이
+            # 자기 패킷 변경을 허용하기 위한 두 근거(R4b/c). 제어 지문은 패킷을 찾지 못하면 생략한다.
+            $sealHeadCommit = [string]$treeState.Head
+            $sealControlHash = Get-QaPacketControlFingerprint -TaskId $TaskId
             # 다른 하네스 경로(Set-QaVerdictStageHarnessFlag 등)가 verdict를 동시에 보강할 수
             # 있으므로, treeHash 봉인도 반드시 동일한 path 단위 RMW mutex 안에서 수행한다.
             # 여기서 일반 원자 쓰기를 쓰면, 이미 읽어 둔 $verdictObj가 동시 갱신 필드를 덮어쓸 수 있다.
@@ -518,6 +598,14 @@ function Test-QaVerdict {
                         $script:cfg086AgentTreeHash = [string]$current.treeHash
                     }
                     $current | Add-Member -NotePropertyName treeHash -NotePropertyValue $fingerprint -Force
+                    # CFG134(R4a): treeHash를 실제로 쓸 때만 headCommit·packetControlHash를 함께 기록한다.
+                    # treeHash가 이미 일치하는 no-op 봉인(CFG086 (e) 계약)은 어떤 바이트도 쓰지 않는다.
+                    if (-not [string]::IsNullOrWhiteSpace($sealHeadCommit) -and [string]$current.headCommit -ne $sealHeadCommit) {
+                        $current | Add-Member -NotePropertyName headCommit -NotePropertyValue $sealHeadCommit -Force
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($sealControlHash) -and [string]$current.packetControlHash -ne $sealControlHash) {
+                        $current | Add-Member -NotePropertyName packetControlHash -NotePropertyValue $sealControlHash -Force
+                    }
                     $changed = $true
                 }
                 # CFG090 Done When 3: 비정상 종료 뒤 인정된 완결은 봉인 사유와 원래 종료 코드를
@@ -591,6 +679,19 @@ function Test-QaVerdict {
         return $false
     }
 
+    # CFG134(P4c/R2b): 확정된 $ExpectedCycle 기준으로 userOverride를 검증한다 — 감사 파일 부재·불일치·
+    # synthetic·비-blocked verdict의 userOverride는 auto-heal 진입 전에 즉시 fail-closed 차단한다.
+    if ($null -eq $QaDispatchedAt -and $verdictObj.PSObject.Properties.Name -contains 'userOverride' -and $null -ne $verdictObj.userOverride) {
+        $overrideState = Test-QaUserOverrideValid -VerdictObj $verdictObj -ExpectedTaskId $TaskId -ExpectedCycle $ExpectedCycle -LogsDir $LogDir
+        if (-not $overrideState.Valid) {
+            Write-Log "⚠️ QA verdict userOverride 검증 실패($($overrideState.Reason)) — 안전상 ⑤ 중단" ERROR
+            return $false
+        }
+        if ($verdictValue -eq 'blocked') {
+            $overrideAccepted = $true
+        }
+    }
+
     # CFG066 Done When 1: 심층 검증
     $validation = Validate-QaVerdict -VerdictObj $verdictObj -ExpectedTaskId $TaskId -ExpectedStage 'qa' -ExpectedCycle $ExpectedCycle -PrecomputedTreeState $sealedTreeState
     $autoHealed = $false
@@ -634,6 +735,12 @@ function Test-QaVerdict {
     }
 
     if ($verdictValue -eq 'pass') { Write-Log "✅ QA verdict=pass → ⑤ 진행" SUCCESS; return $true }
+    # CFG134(P4c/R6e): 사용자 해제가 인정된 blocked는 pass와 동등하게 ⑤를 진행시킨다.
+    if ($overrideAccepted) {
+        Write-Log "사용자 결정으로 QA blocked 해제: $($verdictObj.userOverride.reason)" WARN
+        Write-Log "✅ QA verdict=blocked — 사용자 결정으로 해제($($verdictObj.userOverride.reason)) → ⑤ 진행" SUCCESS
+        return $true
+    }
     Write-Log "❌ QA verdict=$verdictValue → ⑤ 진행 중단 (QA 보고: $($StageConfig['qa'].ReportFile))" ERROR
     return $false
 }
@@ -678,10 +785,18 @@ function Invoke-QaVerdictScopedAutoHeal {
     # (2) 변경이 전혀 없으면(설명되는 diff가 없는 원인 불명 드리프트) 자동 치유하지 않는다.
     if ($changedPaths.Count -eq 0) { return $false }
 
-    # (3) 허용목록(하네스 자신의 라우터 자동 갱신 경로) 밖 변경이 하나라도 섞이면 무조건 거부한다.
+    # (3) 허용목록(하네스 자신의 라우터 자동 갱신 경로 + CFG134(R4) 자기 패킷) 밖 변경이 하나라도
+    #     섞이면 무조건 거부한다. 자기 패킷은 뒤에서 headCommit·packetControlHash 조건을 추가로 검증한다.
     $script:QaVerdictAutoHealAllowlist = @('.agents/briefs/handoff-log.md')
+    $selfPacketChanges = @()
     foreach ($changedPath in $changedPaths) {
-        if ($script:QaVerdictAutoHealAllowlist -notcontains $changedPath) { return $false }
+        if ($script:QaVerdictAutoHealAllowlist -contains $changedPath) { continue }
+        if (Test-QaSelfPacketPath -TaskId $ExpectedTaskId -ChangedPath $changedPath) {
+            $selfPacketChanges += $changedPath
+            continue
+        }
+        # CFG134(R4b): 타 패킷·소스·삭제된 자기 패킷 등 허용목록 밖 변경은 그대로 거부한다.
+        return $false
     }
 
     # (4) 현재 지문을 계산한다.
@@ -704,6 +819,38 @@ function Invoke-QaVerdictScopedAutoHeal {
     }
     $previousTreeHash = [string]$verdictObj.treeHash
     if ($previousTreeHash -eq $newTreeHash) { return $true }
+
+    # CFG134(R4b/c): 자기 패킷이 변경 경로에 있으면 HEAD 이동·제어 지문 변경을 확인한다.
+    #  - headCommit: 봉인 시점 HEAD. 없거나 현재 HEAD와 다르면(사람 커밋 등 HEAD 이동) 거부 —
+    #    HEAD 이동을 auto-heal로 은폐하지 않는다(R4a).
+    #  - packetControlHash: 봉인 시점 제어 지문(Runtime Role Binding·Scope paths·게이트 등급).
+    #    없거나 현재와 다르면 거부 — 자기 패킷의 제어 필드 변조를 통과시키지 않는다(R4c).
+    #  - 두 필드가 없는 기존 verdict(구 봉인)는 자기 패킷 변경을 허용하지 않는다(라우터 경로만 기존대로).
+    if ($selfPacketChanges.Count -gt 0) {
+        $vProps = $verdictObj.PSObject.Properties.Name
+        $vHeadCommit = ''
+        if ($vProps -contains 'headCommit') { $vHeadCommit = [string]$verdictObj.headCommit }
+        $vControlHash = ''
+        if ($vProps -contains 'packetControlHash') { $vControlHash = [string]$verdictObj.packetControlHash }
+        $currentHead = if ($treeState.Head) { [string]$treeState.Head } else { '' }
+        if ([string]::IsNullOrWhiteSpace($vHeadCommit)) {
+            Write-Log '⚠️ [qa] QA verdict 자동 재봉인 거부 — headCommit이 없는 구 봉인 verdict에 대한 자기 패킷 변경은 허용하지 않습니다(-ResealQaVerdict로 재봉인하세요).' WARN
+            return $false
+        }
+        if ($vHeadCommit -ne $currentHead) {
+            Write-Log "⚠️ [qa] QA verdict 자동 재봉인 거부 — HEAD가 봉인 시점($($vHeadCommit.Substring(0, [Math]::Min(12, $vHeadCommit.Length)))…)에서 이동했습니다(현재 $($currentHead.Substring(0, [Math]::Min(12, $currentHead.Length)))…). 자기 패킷 변경을 auto-heal로 은폐하지 않습니다." WARN
+            return $false
+        }
+        if ([string]::IsNullOrWhiteSpace($vControlHash)) {
+            Write-Log '⚠️ [qa] QA verdict 자동 재봉인 거부 — packetControlHash가 없는 구 봉인 verdict에 대한 자기 패킷 변경은 허용하지 않습니다(-ResealQaVerdict로 재봉인하세요).' WARN
+            return $false
+        }
+        $currentControl = Get-QaPacketControlFingerprint -TaskId $ExpectedTaskId
+        if ([string]::IsNullOrWhiteSpace($currentControl) -or $currentControl -ne $vControlHash) {
+            Write-Log '⚠️ [qa] QA verdict 자동 재봉인 거부 — 자기 패킷 제어 지문(Runtime Role Binding·Scope paths·게이트 등급)이 봉인 시점과 다릅니다.' WARN
+            return $false
+        }
+    }
 
     # (6) treeHash 이외 무결성(schema·taskId·stage·cycle·doneWhen·findings)을 먼저 확인한다 —
     #     깨진 verdict를 자동 치유로 통과시키지 않는다(Invoke-QaVerdictReseal과 동일 전제).
@@ -785,6 +932,64 @@ function Invoke-QaVerdictScopedAutoHeal {
     return $true
 }
 
+# CFG134(R2b/P4c): verdict의 userOverride가 유효한지 판정한다. 통과 조건 —
+#  (1) userOverride에 비어 있지 않은 reason, (2) previousVerdict='blocked'(필드가 있을 때),
+#  (3) 감사 파일 $LogsDir/$TaskId-qa-override.json이 존재하고 taskId·cycle·reason이 verdict와
+#  일치(R2b — 감사 파일 없는/불일치하는 override는 실수나 순진한 우회로 보고 차단한다).
+# ExpectedCycle이 -1이면 verdict 자신의 cycle을 쓴다. 감사 파일은 로컬 파일이라 두 파일을 모두
+# 위조하는 악의적 에이전트까지는 막지 못한다(R2c — 런북 한계 문구). 반환: @{ Valid; Reason }.
+function Test-QaUserOverrideValid {
+    param($VerdictObj, [string]$ExpectedTaskId, [int]$ExpectedCycle = -1, [string]$LogsDir)
+    if ($null -eq $VerdictObj -or $VerdictObj.PSObject.Properties.Name -notcontains 'userOverride' -or $null -eq $VerdictObj.userOverride) {
+        return @{ Valid = $false; Reason = 'userOverride_missing' }
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedTaskId)) { return @{ Valid = $false; Reason = 'taskId_unknown' } }
+    if ([string]$VerdictObj.verdict -ne 'blocked') {
+        return @{ Valid = $false; Reason = "override_verdict_not_blocked($([string]$VerdictObj.verdict))" }
+    }
+    if ([bool]$VerdictObj.synthetic -eq $true) {
+        return @{ Valid = $false; Reason = 'override_synthetic_verdict_forbidden' }
+    }
+    $uo = $VerdictObj.userOverride
+    $reason = [string]$uo.reason
+    if ([string]::IsNullOrWhiteSpace($reason)) { return @{ Valid = $false; Reason = 'override_reason_missing' } }
+    if ($uo.PSObject.Properties.Name -contains 'previousVerdict' -and [string]$uo.previousVerdict -ne 'blocked') {
+        return @{ Valid = $false; Reason = "override_previousVerdict_invalid($([string]$uo.previousVerdict))" }
+    }
+    $cycle = -1
+    if ($ExpectedCycle -ge 0) { $cycle = $ExpectedCycle }
+    elseif ($VerdictObj.PSObject.Properties.Name -contains 'cycle') {
+        $parsedCycle = 0
+        if (-not [int]::TryParse([string]$VerdictObj.cycle, [ref]$parsedCycle)) {
+            return @{ Valid = $false; Reason = 'verdict_cycle_unreadable' }
+        }
+        $cycle = $parsedCycle
+    } else {
+        return @{ Valid = $false; Reason = 'verdict_cycle_missing' }
+    }
+    if ([string]::IsNullOrWhiteSpace($LogsDir)) { return @{ Valid = $false; Reason = 'logs_dir_unknown' } }
+    # CFG134: LogsDir는 상대 경로('.agents/briefs/logs')일 수 있다 — Resolve-RepoPath가 있으면
+    # 리포 루트 기준으로 고정한다(테스트 등 cwd가 리포 루트가 아닌 환경 대응). 절대 경로면 그대로.
+    $logsRoot = [string]$LogsDir
+    if (-not [System.IO.Path]::IsPathRooted($logsRoot)) {
+        if (Get-Command Resolve-RepoPath -ErrorAction SilentlyContinue) { $logsRoot = Resolve-RepoPath $logsRoot }
+    }
+    $auditPath = Join-Path $logsRoot "$ExpectedTaskId-qa-override.json"
+    if (-not (Test-Path -LiteralPath $auditPath)) { return @{ Valid = $false; Reason = 'override_audit_file_missing' } }
+    $audit = $null
+    try { $audit = Get-Content -LiteralPath $auditPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {
+        return @{ Valid = $false; Reason = 'override_audit_file_unreadable' }
+    }
+    if ($null -eq $audit) { return @{ Valid = $false; Reason = 'override_audit_file_empty' } }
+    if ([string]$audit.taskId -ne $ExpectedTaskId) { return @{ Valid = $false; Reason = 'override_audit_taskId_mismatch' } }
+    $auditCycle = -1
+    if (-not [int]::TryParse([string]$audit.cycle, [ref]$auditCycle) -or $auditCycle -ne $cycle) {
+        return @{ Valid = $false; Reason = "override_audit_cycle_mismatch(audit=$([string]$audit.cycle) verdict=$cycle)" }
+    }
+    if ([string]$audit.reason -ne $reason) { return @{ Valid = $false; Reason = 'override_audit_reason_mismatch' } }
+    return @{ Valid = $true; Reason = $null }
+}
+
 # CFG083(CFG-BL-056): ④-1(수동 마이그레이션 원격 적용 등 QA 봉인 이후·⑤ 이전에 사람이 만드는 커밋)
 # 이후에도 ⑤ 게이트가 오차단되지 않도록, 사람이 명시적으로 호출하는 treeHash 재봉인 관리자 액션.
 # Validate-QaVerdict/Test-QaVerdict의 자동 비교 로직은 한 글자도 바꾸지 않는다 — 여기서는
@@ -859,7 +1064,11 @@ function Invoke-QaVerdictReseal {
     }
     # 동시 재봉인·다른 하네스 경로의 verdict 보강을 덮어쓰지 않도록 반드시 path 단위 RMW mutex 안에서
     # 수행한다. 갱신 대상은 treeHash·resealCount·lastResealAt 3필드뿐이며 판정 내용은 건드리지 않는다.
+    # CFG134(R4a): treeHash와 함께 headCommit·packetControlHash도 현재 상태로 갱신한다 — 재봉인 뒤에도
+    # auto-heal의 자기 패킷 조건(R4b/c)이 최신 봉인 기준으로 성립하게 하기 위해서다.
     $resealAt = [datetime]::UtcNow.ToString('o')
+    $resealHeadCommit = if ($treeState.Head) { [string]$treeState.Head } else { '' }
+    $resealControlHash = Get-QaPacketControlFingerprint -TaskId $TaskId
     $script:cfg083ResealApplied = $false
     $script:cfg083ResealPrevious = $null
     $script:cfg083ResealRejected = $null
@@ -888,6 +1097,13 @@ function Invoke-QaVerdictReseal {
         if ([string]$current.treeHash -eq $newTreeHash) { return $current }
         $script:cfg083ResealPrevious = [string]$current.treeHash
         $current | Add-Member -NotePropertyName treeHash -NotePropertyValue $newTreeHash -Force
+        # CFG134(R4a): 재봉인 시점의 HEAD 커밋·제어 지문도 같은 RMW 안에서 갱신한다.
+        if (-not [string]::IsNullOrWhiteSpace($resealHeadCommit)) {
+            $current | Add-Member -NotePropertyName headCommit -NotePropertyValue $resealHeadCommit -Force
+        }
+        if (-not [string]::IsNullOrWhiteSpace($resealControlHash)) {
+            $current | Add-Member -NotePropertyName packetControlHash -NotePropertyValue $resealControlHash -Force
+        }
         $resealCount = 1
         if ($current.PSObject.Properties.Name -contains 'resealCount') {
             $parsedCount = 0
@@ -1060,6 +1276,9 @@ function Invoke-QaVerdictSeal {
     }
     $newTreeHash = [string]$treeState.Fingerprint
     $sealAt = [datetime]::UtcNow.ToString('o')
+    # CFG134(R4a): 사후 봉인에도 HEAD 커밋·제어 지문을 함께 기록한다(최초 봉인과 동일 계약).
+    $sealHeadCommit = if ($treeState.Head) { [string]$treeState.Head } else { '' }
+    $sealControlHash = Get-QaPacketControlFingerprint -TaskId $TaskId
     $script:cfg091SealApplied = $false
     $script:cfg091SealRejected = $null
     Write-AtomicRMW -Path $verdictAbs -Transform {
@@ -1090,6 +1309,12 @@ function Invoke-QaVerdictSeal {
         $current | Add-Member -NotePropertyName sealReason -NotePropertyValue 'sealed-after-the-fact' -Force
         $current | Add-Member -NotePropertyName sealReasonText -NotePropertyValue $ReasonText -Force
         $current | Add-Member -NotePropertyName lastSealAt -NotePropertyValue $sealAt -Force
+        if (-not [string]::IsNullOrWhiteSpace($sealHeadCommit)) {
+            $current | Add-Member -NotePropertyName headCommit -NotePropertyValue $sealHeadCommit -Force
+        }
+        if (-not [string]::IsNullOrWhiteSpace($sealControlHash)) {
+            $current | Add-Member -NotePropertyName packetControlHash -NotePropertyValue $sealControlHash -Force
+        }
         $script:cfg091SealApplied = $true
         return $current
     } -Depth 8
@@ -1128,6 +1353,190 @@ function Invoke-QaVerdictSeal {
     }
     Clear-FailureMarker -Stage 'qa'
     Write-Log "✅ [qa] QA verdict 사후 봉인(sealReason=sealed-after-the-fact) — $newTreeHash (사유: $ReasonText, 감사: $auditRel)" SUCCESS
+    return 0
+}
+
+# CFG134(P4/R2/R3/R6): QA verdict=blocked를 사용자 결정으로 해제하는 사람 전용 관리자 액션.
+#  - P4(a)/R6: 대상은 같은 TaskId의 QA verdict 파일이 존재하고 verdict 값이 정확히 'blocked'일 때만.
+#    파일 없음·pass·파싱 실패·synthetic·userOverride 중복이면 fail-closed exit 1.
+#  - P4(b)/R2b: verdict 값은 바꾸지 않고(userOverride만 RMW로 추가) 감사 파일
+#    `$LogDir/$TaskId-qa-override.json`에 {taskId, cycle, treeHash, reason, at, verdictSha256}을 쓴다.
+#    Test-QaVerdict는 이 감사 파일과 cycle·reason 일치를 검증한다(R2c — 두 파일 모두 위조하는
+#    악의적 에이전트까지는 막지 못한다; 대상은 실수·순진한 우회).
+#  - R3: 해제 성공 끝에 Clear-FailureMarker -Stage 'qa' — -Chain 재개가 ④ 재디스패치 없이 ⑤에서 시작.
+#  - R6b: treeHash를 건드리지 않는다 — 어긋나면 기존 -ResealQaVerdict/auto-heal이 처리한다.
+#  - R6d: 감사 로그는 -ResealQaVerdict와 같은 append-only 방식으로 남긴다(trigger='user-override').
+function Invoke-QaVerdictAcceptBlocked {
+    param([string]$ReasonText)
+    if ([string]::IsNullOrWhiteSpace($ReasonText)) {
+        Write-Log '오류: -AcceptBlockedQaVerdict는 -Reason으로 사용자 결정 원문을 반드시 남기세요.' ERROR
+        return 1
+    }
+    $verdictRel = $StageConfig['qa'].VerdictFile
+    $verdictAbs = Resolve-RepoPath $verdictRel
+    if ([string]::IsNullOrWhiteSpace($verdictAbs) -or -not (Test-Path -LiteralPath $verdictAbs)) {
+        Write-Log "오류: QA verdict 파일이 없습니다($verdictRel) — 해제 대상이 아닙니다." ERROR
+        return 1
+    }
+    $verdictObj = $null
+    try {
+        $verdictObj = Get-Content -LiteralPath $verdictAbs -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        Write-Log "오류: QA verdict JSON 파싱 실패($verdictRel) — 해제를 거부합니다: $($_.Exception.Message)" ERROR
+        return 1
+    }
+    if ($null -eq $verdictObj) {
+        Write-Log "오류: QA verdict가 비어 있습니다($verdictRel) — 해제를 거부합니다." ERROR
+        return 1
+    }
+    $verdictValue = [string]$verdictObj.verdict
+    if ($verdictValue -ne 'blocked') {
+        Write-Log "오류: QA verdict가 blocked가 아닙니다(verdict=$verdictValue) — pass 등 다른 판정은 해제 대상이 아닙니다." ERROR
+        return 1
+    }
+    if ([bool]$verdictObj.synthetic -eq $true) {
+        Write-Log '오류: QA verdict가 합성(synthetic=true)입니다 — 합성 판정은 사용자 해제 대상이 아닙니다.' ERROR
+        return 1
+    }
+    $cycle = 0
+    if ($verdictObj.PSObject.Properties.Name -notcontains 'cycle' -or -not [int]::TryParse([string]$verdictObj.cycle, [ref]$cycle)) {
+        Write-Log '오류: verdict의 cycle을 읽을 수 없습니다 — 감사 기록을 남길 수 없어 해제를 거부합니다.' ERROR
+        return 1
+    }
+    if ($verdictObj.PSObject.Properties.Name -contains 'userOverride' -and $null -ne $verdictObj.userOverride) {
+        Write-Log '오류: verdict에 이미 userOverride가 있습니다 — 중복 해제를 거부합니다.' ERROR
+        return 1
+    }
+    # treeHash 제외 무결성(schema·taskId·stage·cycle·doneWhen·findings)을 먼저 확인한다 —
+    # 타 작업 verdict나 깨진 verdict에 userOverride를 찍거나 qa 실패 마커를 지우지 않는다.
+    $preValidation = Validate-QaVerdict -VerdictObj $verdictObj -ExpectedTaskId $TaskId -ExpectedStage 'qa' -ExpectedCycle $cycle -SkipWorktreeFingerprint
+    if (-not $preValidation.Valid) {
+        foreach ($r in $preValidation.Reasons) { Write-Log "⚠️ QA blocked 사용자 해제 거부 — 무결성 검증 실패: $r" ERROR }
+        Write-Log "오류: treeHash 이외 무결성이 깨진 verdict는 사용자 해제하지 않습니다($($preValidation.Reasons.Count)건)." ERROR
+        return 1
+    }
+    # 살아 있는 실행과 경합하지 않는다(R6c) — 재봉인과 동일한 가드.
+    $live = Test-LiveStageActivity
+    if ($live) {
+        Write-Log "⛔ [사용자 해제] 살아 있는 실행이 있어 QA blocked 해제를 진행하지 않습니다: $live" ERROR
+        return 1
+    }
+    $overrideAt = [datetime]::UtcNow.ToString('o')
+    # 감사 파일에 기록할 verdict 파일 지문(해제 시점 기준 — 이후 봉인·재봉인으로 바뀔 수 있어 포렌식 근거).
+    $verdictSha256 = $null
+    try {
+        $shaForAudit = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $verdictBytes = [System.IO.File]::ReadAllBytes($verdictAbs)
+            $verdictSha256 = ([System.BitConverter]::ToString($shaForAudit.ComputeHash($verdictBytes))).Replace('-', '')
+        } finally { $shaForAudit.Dispose() }
+    } catch { $verdictSha256 = $null }
+    $treeHashAtOverride = ''
+    if ($verdictObj.PSObject.Properties.Name -contains 'treeHash') { $treeHashAtOverride = [string]$verdictObj.treeHash }
+
+    # 감사 파일을 verdict RMW보다 먼저 쓴다 — RMW 성공 뒤 감사 쓰기가 실패하면 Test-QaVerdict가
+    # 감사 파일 부족으로 차단하는 어긋난 상태가 되기 때문이다(R2b의 검증 순서와 정합).
+    # RMW가 잠금 안에서 거부되면 새로 쓴 감사 파일을 정리해 고아 감사 파일이 남지 않게 한다.
+    $auditRel = "$LogDir/$TaskId-qa-override.json"
+    $auditAbs = Resolve-RepoPath $auditRel
+    $auditExistedBefore = Test-Path -LiteralPath $auditAbs
+    $auditValue = [ordered]@{
+        schemaVersion = 1
+        taskId = $TaskId
+        cycle = $cycle
+        treeHash = $treeHashAtOverride
+        reason = $ReasonText
+        at = $overrideAt
+        verdictSha256 = $verdictSha256
+    }
+    try {
+        Write-AtomicJson -Path $auditAbs -Value $auditValue -Depth 6
+    } catch {
+        Write-Log "오류: 사용자 해제 감사 파일 기록에 실패했습니다($auditRel) — 해제를 거부합니다: $($_.Exception.Message)" ERROR
+        return 1
+    }
+
+    $script:cfg134OverrideApplied = $false
+    $script:cfg134OverrideRejected = $null
+    try {
+        Write-AtomicRMW -Path $verdictAbs -Transform {
+            param($current)
+            if ($null -eq $current) {
+                $script:cfg134OverrideRejected = 'QA verdict가 RMW 잠금 획득 전에 사라졌거나 JSON 파싱에 실패했습니다.'
+                return $null
+            }
+            # 잠금 안에서 최신 객체를 다시 검증한다 — 초기 검증과 잠금 획득 사이에 바뀌었을 수 있다.
+            $currentValue = [string]$current.verdict
+            if ($currentValue -ne 'blocked') {
+                $script:cfg134OverrideRejected = "RMW 잠금 안에서 다시 읽은 verdict가 blocked가 아닙니다(verdict=$currentValue)."
+                return $null
+            }
+            if ([bool]$current.synthetic -eq $true) {
+                $script:cfg134OverrideRejected = 'RMW 잠금 안에서 다시 읽은 verdict가 합성(synthetic=true)입니다.'
+                return $null
+            }
+            $lockedCycle = 0
+            if ($current.PSObject.Properties.Name -notcontains 'cycle' -or -not [int]::TryParse([string]$current.cycle, [ref]$lockedCycle) -or $lockedCycle -ne $cycle) {
+                $script:cfg134OverrideRejected = "RMW 잠금 안에서 다시 읽은 verdict의 cycle이 감사 기록($cycle)과 다릅니다."
+                return $null
+            }
+            if ($current.PSObject.Properties.Name -contains 'userOverride' -and $null -ne $current.userOverride) {
+                $script:cfg134OverrideRejected = 'RMW 잠금 안에서 다시 읽은 verdict에 이미 userOverride가 있습니다.'
+                return $null
+            }
+            $lockedValidation = Validate-QaVerdict -VerdictObj $current -ExpectedTaskId $TaskId -ExpectedStage 'qa' -ExpectedCycle $lockedCycle -SkipWorktreeFingerprint
+            if (-not $lockedValidation.Valid) {
+                $script:cfg134OverrideRejected = "RMW 잠금 안에서 다시 읽은 verdict 무결성 검증 실패: $($lockedValidation.Reasons -join '; ')"
+                return $null
+            }
+            $current | Add-Member -NotePropertyName userOverride -NotePropertyValue ([pscustomobject][ordered]@{
+                reason = $ReasonText
+                at = $overrideAt
+                previousVerdict = 'blocked'
+            }) -Force
+            $script:cfg134OverrideApplied = $true
+            return $current
+        } -Depth 8
+    } catch {
+        if (-not $auditExistedBefore -and (Test-Path -LiteralPath $auditAbs)) { Remove-Item -LiteralPath $auditAbs -Force -ErrorAction SilentlyContinue }
+        Remove-Variable -Name cfg134OverrideApplied -Scope Script -ErrorAction SilentlyContinue
+        Remove-Variable -Name cfg134OverrideRejected -Scope Script -ErrorAction SilentlyContinue
+        Write-Log "오류: QA blocked 사용자 해제 RMW 실패: $($_.Exception.Message)" ERROR
+        return 1
+    }
+    $applied = [bool]$script:cfg134OverrideApplied
+    $rejected = [string]$script:cfg134OverrideRejected
+    Remove-Variable -Name cfg134OverrideApplied -Scope Script -ErrorAction SilentlyContinue
+    Remove-Variable -Name cfg134OverrideRejected -Scope Script -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($rejected)) {
+        if (-not $auditExistedBefore -and (Test-Path -LiteralPath $auditAbs)) { Remove-Item -LiteralPath $auditAbs -Force -ErrorAction SilentlyContinue }
+        Write-Log "오류: QA blocked 사용자 해제를 거부합니다 — $rejected" ERROR
+        return 1
+    }
+    if (-not $applied) { return 0 }
+    # CFG134(R3): 해제 성공 시 qa 실패 마커를 해소한다 — -Chain 재개가 ④ 재디스패치 없이 ⑤에서 시작한다.
+    Clear-FailureMarker -Stage 'qa'
+    # CFG134(R6d): 재봉인과 같은 append-only 감사 로그에도 남긴다(trigger 구분).
+    try {
+        $resealAuditRel = "$LogDir/$TaskId-qa-reseal-audit.log"
+        $resealAuditAbs = Resolve-RepoPath $resealAuditRel
+        $resealAuditParent = Split-Path -Parent $resealAuditAbs
+        if (-not [string]::IsNullOrWhiteSpace($resealAuditParent) -and -not (Test-Path -LiteralPath $resealAuditParent)) {
+            New-Item -ItemType Directory -Path $resealAuditParent -Force | Out-Null
+        }
+        $auditEntry = [ordered]@{
+            at = $overrideAt
+            taskId = $TaskId
+            reason = $ReasonText
+            trigger = 'user-override'
+            previousTreeHash = $treeHashAtOverride
+            newTreeHash = $treeHashAtOverride
+        } | ConvertTo-Json -Compress -Depth 4
+        [System.IO.File]::AppendAllText($resealAuditAbs, $auditEntry + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Write-Log "⚠️ [qa] 사용자 해제는 적용됐지만 감사 로그 기록에 실패했습니다: $($_.Exception.Message)" WARN
+    }
+    Write-Log "✅ [qa] QA blocked 사용자 해제 — verdict 값 보존, userOverride 기록, qa 실패 마커 해소 (사유: $ReasonText, 감사: $auditRel)" SUCCESS
     return 0
 }
 

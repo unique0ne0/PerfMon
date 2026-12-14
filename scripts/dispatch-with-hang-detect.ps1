@@ -82,6 +82,11 @@ param(
     # 누락된 유효 verdict를 사후 봉인하는 관리자 액션. -ResealQaVerdict(이미 봉인된 verdict의 treeHash
     # 갱신)와 구분된다 — 이쪽은 "treeHash가 아예 없는" verdict가 대상이다. -Reason 필수.
     [Parameter(Mandatory=$false)][switch]$SealQaVerdict,
+    # CFG134(P4/R6): QA verdict=blocked를 사용자 결정으로 해제하는 사람 전용 관리자 액션.
+    # -Reason(사용자 결정 원문) 필수. verdict 값은 보존하고 userOverride{reason, at, previousVerdict}와
+    # 감사 파일($LogDir/$TaskId-qa-override.json)을 기록하며 qa 실패 마커를 해소한다. 구현·QA 에이전트
+    # 프롬프트에 이 스위치를 안내하지 않는다. -SkipVerdictGate는 비상용으로 그대로 둔다.
+    [Parameter(Mandatory=$false)][switch]$AcceptBlockedQaVerdict,
     # CFG093(CFG-BL-074): 사람이 설정하는 공급자 쿨다운 관리자 액션.
     [Parameter(Mandatory=$false)][switch]$MarkProviderCooldown,
     [Parameter(Mandatory=$false)][switch]$ClearProviderCooldown,
@@ -974,6 +979,7 @@ if ($MyInvocation.InvocationName -ne '.' -and ($MyInvocation.Line -notmatch '^\s
         -ManualComplete:$ManualComplete -ManualAbort:$ManualAbort -ChallengeReview:$ChallengeReview -Reason $Reason `
         -ResealQaVerdict:$ResealQaVerdict `
         -SealQaVerdict:$SealQaVerdict `
+        -AcceptBlockedQaVerdict:$AcceptBlockedQaVerdict `
         -MarkProviderCooldown:$MarkProviderCooldown -ClearProviderCooldown:$ClearProviderCooldown `
         -Principal $Principal -Until $Until `
         -StageConfig $StageConfig -RepoRoot $RepoRoot -ProfileModule $ProfileModule -ProfileConfigPath $ProfileConfigPath
