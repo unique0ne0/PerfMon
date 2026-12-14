@@ -34,6 +34,11 @@ function Get-AntigravityTerminalEvidence {
         $eventName = [string](@($event.event, $event.type, $event.kind) | Where-Object { $_ } | Select-Object -First 1)
         $rawError = (@($event.error, $event.message, $event.detail, $event.result.error, $event.result.message) | Where-Object { $_ } | Select-Object -First 1)
         $approvalEventNames = @('error', 'result', 'terminal', 'permission', 'permission_denied', 'tool_confirmation')
+        # CFG133(BH-BL-122 ④): event/type/kind 가 모두 없는 줄(agy 'Eligibility check failed' 등)은
+        # 위 파이프라인이 아무것도 내지 않아 캐스트 결과가 $null 이고(빈 문자열이 아니다),
+        # .ToLowerInvariant() 가 InvokeMethodOnNull 로 크래시한다(2026-12-04 BL025 ④, 큐 중단).
+        # 이름이 없는 줄은 증거로 볼 수 없으므로 건너뛴다.
+        if ([string]::IsNullOrEmpty($eventName)) { continue }
         if ($approvalEventNames -notcontains $eventName.ToLowerInvariant() -or -not $rawError) { continue }
         $rawError = [string]$rawError
         if ($rawError -notmatch '(?i)(permission.+headless mode|requir[ea][sd]?\s+the\s+["``]?command["``]?\s+permission|auto-denied.+permission|user denied permission|permission check failed)') { continue }
@@ -108,6 +113,8 @@ function Get-AntigravityConversationId {
     foreach ($line in @(Get-Content -LiteralPath $logAbs -ErrorAction SilentlyContinue)) {
         try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         $eventName = [string](@($event.event, $event.type, $event.kind) | Where-Object { $_ } | Select-Object -First 1)
+        # CFG133: 같은 패턴의 두 번째 지점 — 빈 event 이름에서 ToLowerInvariant() 가 크래시하지 않게 건너뛴다.
+        if ([string]::IsNullOrEmpty($eventName)) { continue }
         if (@('init', 'result') -notcontains $eventName.ToLowerInvariant()) { continue }
         $candidate = @($event.conversation_id, $event.result.conversation_id) | Where-Object { $_ } | Select-Object -First 1
         if ($candidate -and [string]$candidate -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {

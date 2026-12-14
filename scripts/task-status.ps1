@@ -126,12 +126,47 @@ function Get-HarnessNormalizedFileHash {
     $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
     return (Get-HarnessContentHash -Text (Get-HarnessNormalizedText -Text $text))
 }
+function Get-HarnessHeadBlobText {
+    # CFG133(BH-BL-122 ③): `& git show` 파이프 캡처는 native stdout을 콘솔 코드페이지로 디코드한다.
+    # Windows PowerShell 5.1은 UTF-8 blob을 그대로 디코드했지만 PowerShell 7(실측 7.7.1, 콘솔 CP949)은
+    # 같은 바이트를 CP949로 읽어 비ASCII(한글)가 깨진 문자열을 만든다 — 그 문자열로 해시를 만들면
+    # 정본 HEAD와 바이트가 같은 사본도 "진짜 드리프트"로 오판한다. CFG117(Get-HeadBlobBytes)과 같이
+    # stdout BaseStream에서 바이트를 읽어 UTF-8로 직접 디코드해 실행 엔진에 의존하지 않게 한다.
+    # Revision(기본 HEAD)에 자산이 없거나 git 실행이 실패하면 $null.
+    param([string]$ConfigRoot, [string]$Asset, [string]$Revision = 'HEAD')
+    if ([string]::IsNullOrWhiteSpace($ConfigRoot) -or [string]::IsNullOrWhiteSpace($Asset) -or [string]::IsNullOrWhiteSpace($Revision)) { return $null }
+    $rootArg = $ConfigRoot.TrimEnd('\', '/')
+    if ($rootArg -match '^[A-Za-z]:$') { $rootArg = $rootArg + '/' }
+    if ([string]::IsNullOrWhiteSpace($rootArg)) { return $null }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = '-C "{0}" show "{1}:global/harness/{2}"' -f $rootArg, $Revision, $Asset
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $process = $null
+    $stream = $null
+    try {
+        $process = [System.Diagnostics.Process]::Start($psi)
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stream = New-Object System.IO.MemoryStream
+        $process.StandardOutput.BaseStream.CopyTo($stream)
+        $process.WaitForExit()
+        try { $null = $stderrTask.GetAwaiter().GetResult() } catch { }
+        if ($process.ExitCode -ne 0) { return $null }
+        return [System.Text.Encoding]::UTF8.GetString($stream.ToArray())
+    } catch {
+        return $null
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
 function Get-HarnessHeadBlobHash {
     param([string]$ConfigRoot, [string]$Asset)
-    try {
-        $text = (& git -C $ConfigRoot show ("HEAD:global/harness/" + $Asset) 2>$null) -join "`n"
-        if ($LASTEXITCODE -ne 0) { return $null }
-    } catch { return $null }
+    $text = Get-HarnessHeadBlobText -ConfigRoot $ConfigRoot -Asset $Asset
+    if ($null -eq $text) { return $null }
     return (Get-HarnessContentHash -Text (Get-HarnessNormalizedText -Text $text))
 }
 # 정본 작업 트리에서 미커밋인 하네스 자산 이름 집합을 돌려준다(수정·추가·삭제 포함).
@@ -192,9 +227,11 @@ function Get-HarnessAssetHistoryHashes {
             foreach ($line in $logResult.Output) {
                 $sha = ([string]$line).Trim()
                 if ([string]::IsNullOrWhiteSpace($sha)) { continue }
-                $showResult = Invoke-HarnessHistoryGit -ConfigRoot $ConfigRoot -GitArgs @('show', ($sha + ':' + $rel))
-                if ($showResult.Code -ne 0) { continue }
-                $h = Get-HarnessContentHash -Text (Get-HarnessNormalizedText -Text (($showResult.Output) -join "`n"))
+                # CFG133 QA: 과거 커밋 blob 도 콘솔 코드페이지에 의존하지 않도록 바이트→UTF-8 경로를 공유한다.
+                $script:HarnessHistoryGitCalls++
+                $blobText = Get-HarnessHeadBlobText -ConfigRoot $ConfigRoot -Asset $Asset -Revision $sha
+                if ($null -eq $blobText) { continue }
+                $h = Get-HarnessContentHash -Text (Get-HarnessNormalizedText -Text $blobText)
                 if ($h) { $hashes[$h] = $true }
             }
         }
