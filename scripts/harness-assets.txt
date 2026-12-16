@@ -22,6 +22,7 @@ session-carryover-inject.ps1
 gy-orchestrator-prompt.md
 commit-harness-sync.ps1
 task-status.ps1
+pipeline-settings.ps1
 sweep-orphan-browsers.ps1
 stage-thresholds.json
 harness-contracts.ps1

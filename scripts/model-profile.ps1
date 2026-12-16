@@ -315,6 +315,7 @@ function Read-QuotaTelemetry {
     if ($null -eq $telemetry) { return $null }
     return [pscustomobject]@{
         SevenDayPercent = $telemetry.sevenDayUsedPercentage
+        FiveHourPercent = $telemetry.fiveHourUsedPercentage
         ObservedAt      = $telemetry.observedAt
     }
 }
@@ -535,6 +536,610 @@ function Format-PlanningQuotaSource {
         'local-override' { return '[source: local-override]' }
         'explicit' { return '[source: explicit]' }
         default { return '[source: config]' }
+    }
+}
+
+function Get-AgyQuotaTelemetryPath {
+    # CFG135: agy 남은 쿼터 캐시 기본 경로. $home은 PowerShell 자동 변수($HOME)라 쓸 수 없다.
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+    if ([string]::IsNullOrWhiteSpace($userHome)) { return $null }
+    return (Join-Path $userHome '.agents\harness\logs\agy-quota.json')
+}
+
+function Get-CodexQuotaSessionsRoot {
+    # CFG135: Codex 세션 로그 루트 기본 경로.
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+    if ([string]::IsNullOrWhiteSpace($userHome)) { return $null }
+    return (Join-Path $userHome '.codex\sessions')
+}
+
+function Get-QuotaNumberOrNull {
+    param([object]$Value)
+    $parsed = ConvertTo-QuotaPercent -Value $Value
+    if ($null -eq $parsed -or [double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) { return $null }
+    return $parsed
+}
+
+function Get-QuotaRawPropertyValue {
+    param([object]$Object, [string[]]$Names)
+    if ($null -eq $Object) { return $null }
+    foreach ($name in $Names) {
+        $prop = $Object.PSObject.Properties[$name]
+        if ($null -ne $prop -and $null -ne $prop.Value -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+            return $prop.Value
+        }
+    }
+    return $null
+}
+
+function Get-QuotaPercentPropertyValue {
+    param([object]$Object, [string[]]$Names)
+    $raw = Get-QuotaRawPropertyValue -Object $Object -Names $Names
+    if ($null -eq $raw) { return $null }
+    return (Get-QuotaNumberOrNull -Value $raw)
+}
+
+function ConvertTo-QuotaResetTime {
+    # CFG135 R3/R9: resets_at은 epoch 초(정수·실수 겸용) 또는 ISO 문자열이다. 로컬 DateTime으로 정규화한다.
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) { return (ConvertTo-QuotaLocalTime -Value $Value) }
+    $text = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    if ($text -match '^\d+(?:\.\d+)?$') {
+        $seconds = 0.0
+        if (-not [double]::TryParse($text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$seconds)) { return $null }
+        if ($seconds -le 0 -or [double]::IsNaN($seconds) -or [double]::IsInfinity($seconds)) { return $null }
+        try { return [DateTimeOffset]::FromUnixTimeSeconds([long][math]::Floor($seconds)).LocalDateTime } catch { return $null }
+    }
+    return (ConvertTo-QuotaLocalTime -Value $text)
+}
+
+function ConvertFrom-AgyUsageOutput {
+    # CFG135 P1(b)/T1: `agy usage` 탭 구분 출력 → Gemini Models 두 행의 남은 비율·리셋 시각.
+    # Claude and GPT models 행은 무시한다(R10). 빈 출력·형식 이상(둘 중 한 행이라도 없음)이면 $null.
+    param([object]$Text)
+    if ($null -eq $Text) { return $null }
+    $raw = [string]$Text
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $weekly = $null; $fiveHour = $null; $weeklyReset = $null; $fiveHourReset = $null
+    foreach ($line in @($raw -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $cells = @($line -split "`t" | ForEach-Object { $_.Trim() })
+        if ($cells.Count -lt 3) { continue }
+        if ($cells[0] -ne 'Gemini Models') { continue }
+        $label = $cells[1]
+        $percentText = $cells[2]
+        if (-not [string]::IsNullOrWhiteSpace($percentText)) { $percentText = $percentText.TrimEnd('%').Trim() }
+        $percent = Get-QuotaNumberOrNull -Value $percentText
+        if ($null -eq $percent -or $percent -lt 0 -or $percent -gt 100) { return $null }
+        $resetText = $null
+        if ($cells.Count -ge 4 -and -not [string]::IsNullOrWhiteSpace($cells[3])) { $resetText = $cells[3] }
+        if ($label -eq 'Weekly Limit Remaining') { $weekly = $percent; $weeklyReset = $resetText }
+        elseif ($label -eq 'Five Hour Limit Remaining') { $fiveHour = $percent; $fiveHourReset = $resetText }
+    }
+    if ($null -eq $weekly -or $null -eq $fiveHour) { return $null }
+    return [pscustomobject]@{
+        weeklyRemainingPercent = $weekly
+        fiveHourRemainingPercent = $fiveHour
+        weeklyResetsAt = $weeklyReset
+        fiveHourResetsAt = $fiveHourReset
+    }
+}
+
+function Get-CodexQuotaCandidateFiles {
+    # CFG135 R7: YYYY/MM/DD 역순 디렉터리 탐색(평면 디렉터리는 일반 탐색 폴백). 전체 재귀 탐색 금지.
+    param([string]$SessionsRoot)
+    $files = @()
+    if ([string]::IsNullOrWhiteSpace($SessionsRoot) -or -not (Test-Path -LiteralPath $SessionsRoot)) { return @() }
+    $dayDirs = @()
+    $years = @(Get-ChildItem -LiteralPath $SessionsRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}$' } | Sort-Object Name -Descending)
+    foreach ($y in $years) {
+        $months = @(Get-ChildItem -LiteralPath $y.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{2}$' } | Sort-Object Name -Descending)
+        foreach ($m in $months) {
+            $days = @(Get-ChildItem -LiteralPath $m.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{2}$' } | Sort-Object Name -Descending)
+            foreach ($d in $days) { $dayDirs += $d.FullName }
+        }
+    }
+    if ($dayDirs.Count -gt 0) {
+        foreach ($dir in $dayDirs) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue)) {
+                $files += [pscustomobject]@{ Path = $f.FullName; LastWriteUtc = $f.LastWriteTimeUtc }
+            }
+        }
+    }
+    if ($files.Count -eq 0) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $SessionsRoot -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue)) {
+            $files += [pscustomobject]@{ Path = $f.FullName; LastWriteUtc = $f.LastWriteTimeUtc }
+        }
+    }
+    return @($files | Sort-Object LastWriteUtc -Descending | Select-Object -First 5)
+}
+
+function Read-CodexQuotaTelemetry {
+    # CFG135 P1(a)/R3/R7/T2: 최근 수정 rollout-*.jsonl 상위 5개를 읽어 마지막 non-null rate_limits를 쓴다.
+    # 경로 루트는 오래된 값일 수 있으며, 파일/필드가 없으면 $null. 파일 전체 파싱은 하지 않는다.
+    param([string]$SessionsRoot)
+    if ([string]::IsNullOrWhiteSpace($SessionsRoot)) { $SessionsRoot = Get-CodexQuotaSessionsRoot }
+    if ([string]::IsNullOrWhiteSpace($SessionsRoot)) { return $null }
+    $candidates = @(Get-CodexQuotaCandidateFiles -SessionsRoot $SessionsRoot)
+    foreach ($candidate in $candidates) {
+        $path = [string]$candidate.Path
+        $stream = $null
+        try {
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $stream = New-Object System.IO.FileStream -ArgumentList @($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $length = $stream.Length
+            if ($length -le 0) { continue }
+            $chunkSize = [long]65536
+            $found = $null
+            while ($true) {
+                $start = [Math]::Max([long]0, $length - $chunkSize)
+                $readLen = [int]($length - $start)
+                $buffer = New-Object byte[] $readLen
+                $null = $stream.Seek($start, [System.IO.SeekOrigin]::Begin)
+                $read = 0
+                while ($read -lt $readLen) {
+                    $n = $stream.Read($buffer, $read, $readLen - $read)
+                    if ($n -le 0) { break }
+                    $read += $n
+                }
+                if ($read -lt $readLen) {
+                    $trimmed = New-Object byte[] $read
+                    [Array]::Copy($buffer, 0, $trimmed, 0, $read)
+                    $buffer = $trimmed
+                }
+                $text = [System.Text.Encoding]::UTF8.GetString($buffer)
+                if ($start -gt 0) {
+                    $nl = $text.IndexOf("`n")
+                    if ($nl -ge 0) { $text = $text.Substring($nl + 1) } else { $text = '' }
+                }
+                $lines = @($text -split "`r?`n")
+                for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+                    $line = $lines[$i].Trim()
+                    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                    if ($line.IndexOf('rate_limits') -lt 0) { continue }
+                    try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                    if ($null -eq $obj) { continue }
+                    $rate = $null
+                    if ($obj.PSObject.Properties['rate_limits'] -and $null -ne $obj.rate_limits) { $rate = $obj.rate_limits }
+                    elseif ($obj.PSObject.Properties['payload'] -and $null -ne $obj.payload -and $obj.payload.PSObject.Properties['rate_limits'] -and $null -ne $obj.payload.rate_limits) { $rate = $obj.payload.rate_limits }
+                    if ($null -eq $rate) { continue }
+                    $limitId = $null
+                    if ($rate.PSObject.Properties['limit_id']) { $limitId = [string]$rate.limit_id }
+                    if (-not [string]::IsNullOrWhiteSpace($limitId) -and $limitId -ne 'codex') { continue }
+                    $primary = $null; $secondary = $null
+                    if ($rate.PSObject.Properties['primary']) { $primary = $rate.primary }
+                    if ($rate.PSObject.Properties['secondary']) { $secondary = $rate.secondary }
+                    $primaryUsed = $null; $secondaryUsed = $null
+                    if ($null -ne $primary -and $primary.PSObject.Properties['used_percent']) { $primaryUsed = Get-QuotaNumberOrNull -Value $primary.used_percent }
+                    if ($null -ne $secondary -and $secondary.PSObject.Properties['used_percent']) { $secondaryUsed = Get-QuotaNumberOrNull -Value $secondary.used_percent }
+                    if ($null -eq $primaryUsed -and $null -eq $secondaryUsed) { continue }
+                    $primaryReset = $null; $secondaryReset = $null
+                    if ($null -ne $primary -and $primary.PSObject.Properties['resets_at'] -and $null -ne $primary.resets_at -and -not [string]::IsNullOrWhiteSpace([string]$primary.resets_at)) {
+                        $ra = 0.0
+                        if ([double]::TryParse([string]$primary.resets_at, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$ra)) { $primaryReset = [long][math]::Floor($ra) }
+                    }
+                    if ($null -ne $secondary -and $secondary.PSObject.Properties['resets_at'] -and $null -ne $secondary.resets_at -and -not [string]::IsNullOrWhiteSpace([string]$secondary.resets_at)) {
+                        $ra2 = 0.0
+                        if ([double]::TryParse([string]$secondary.resets_at, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$ra2)) { $secondaryReset = [long][math]::Floor($ra2) }
+                    }
+                    $observedAt = $null
+                    if ($obj.PSObject.Properties['timestamp'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.timestamp)) { $observedAt = $obj.timestamp } else { $observedAt = $candidate.LastWriteUtc }
+                    $weeklyRemaining = $null
+                    if ($null -ne $secondaryUsed) { $weeklyRemaining = 100 - $secondaryUsed }
+                    $fiveHourRemaining = $null
+                    if ($null -ne $primaryUsed) { $fiveHourRemaining = 100 - $primaryUsed }
+                    $found = [pscustomobject]@{
+                        Principal = 'codex'
+                        WeeklyRemainingPercent = $weeklyRemaining
+                        FiveHourRemainingPercent = $fiveHourRemaining
+                        PrimaryResetsAt = $primaryReset
+                        SecondaryResetsAt = $secondaryReset
+                        ObservedAt = $observedAt
+                        Source = 'codex-session-log'
+                    }
+                    break
+                }
+                if ($null -ne $found) { break }
+                if ($start -eq 0) { break }
+                if ($chunkSize -ge $length) { $chunkSize = $length } else { $chunkSize = $chunkSize * 2 }
+                if ($chunkSize -gt $length) { $chunkSize = $length }
+            }
+            if ($null -ne $found) { return $found }
+        } catch {
+        } finally {
+            if ($null -ne $stream) { try { $stream.Dispose() } catch { } }
+        }
+    }
+    return $null
+}
+
+function Read-AgyQuotaTelemetry {
+    # CFG135 P1(b): agy 쿼터 캐시 읽기(읽기 전용, agy 실행 없음).
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { $Path = Get-AgyQuotaTelemetryPath }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    try { $cache = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $cache) { return $null }
+    $source = 'agy-quota-cache'
+    if ($cache.PSObject.Properties['source'] -and $cache.source) { $source = [string]$cache.source }
+    return [pscustomobject]@{
+        Principal = 'gemini'
+        WeeklyRemainingPercent = $cache.weeklyRemainingPercent
+        FiveHourRemainingPercent = $cache.fiveHourRemainingPercent
+        WeeklyResetsAt = $cache.weeklyResetsAt
+        FiveHourResetsAt = $cache.fiveHourResetsAt
+        ObservedAt = $cache.observedAt
+        Source = $source
+    }
+}
+
+function Resolve-AgyExecutablePath {
+    # CFG135 R6: 실행 파일 3단 해석 — 설정 → Get-Command agy → %LOCALAPPDATA%\agy\bin\agy.exe.
+    param([string]$ConfiguredPath)
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredPath) -and (Test-Path -LiteralPath $ConfiguredPath)) { return $ConfiguredPath }
+    if ($script:ProfileConfig -and $script:ProfileConfig.antigravity -and $script:ProfileConfig.antigravity.executablePath) {
+        $candidate = [string]$script:ProfileConfig.antigravity.executablePath
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $cmd = Get-Command 'agy' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) { return $cmd.Source }
+    if ($env:LOCALAPPDATA) {
+        $candidate = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function Invoke-AgyUsageCommand {
+    # CFG135 R6: ProcessStartInfo + 비동기 바이트 읽기 + 명시적 UTF-8 디코드. stdin 즉시 닫기.
+    # 타임아웃 시 taskkill /T /F로 프로세스 트리 종료. 실패·타임아웃은 $null.
+    param([string]$ExecutablePath, [int]$TimeoutSeconds = 60)
+    if ([string]::IsNullOrWhiteSpace($ExecutablePath)) { return $null }
+    $process = $null
+    $stdoutStream = $null; $stderrStream = $null; $stdoutMs = $null; $stderrMs = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExecutablePath
+        $psi.Arguments = 'usage'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $psi
+        $null = $process.Start()
+        try { $process.StandardInput.Close() } catch { }
+        $stdoutStream = $process.StandardOutput.BaseStream
+        $stderrStream = $process.StandardError.BaseStream
+        $stdoutMs = New-Object System.IO.MemoryStream
+        $stderrMs = New-Object System.IO.MemoryStream
+        $stdoutTask = $stdoutStream.CopyToAsync($stdoutMs)
+        $stderrTask = $stderrStream.CopyToAsync($stderrMs)
+        $timeoutMs = [int]([Math]::Max(1, $TimeoutSeconds) * 1000)
+        if (-not $process.WaitForExit($timeoutMs)) {
+            try {
+                $tk = New-Object System.Diagnostics.ProcessStartInfo
+                $tk.FileName = 'taskkill.exe'
+                $tk.Arguments = "/PID $($process.Id) /T /F"
+                $tk.UseShellExecute = $false
+                $tk.CreateNoWindow = $true
+                $tkProc = [System.Diagnostics.Process]::Start($tk)
+                if ($tkProc) { $null = $tkProc.WaitForExit(10000) }
+            } catch { }
+            try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+            return $null
+        }
+        try { $null = $stdoutTask.Wait(5000) } catch { }
+        try { $null = $stderrTask.Wait(5000) } catch { }
+        if ($process.ExitCode -ne 0) { return $null }
+        $bytes = $stdoutMs.ToArray()
+        if ($null -eq $bytes -or $bytes.Length -eq 0) { return '' }
+        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        return $null
+    } finally {
+        foreach ($obj in @($stdoutMs, $stderrMs, $stdoutStream, $stderrStream, $process)) {
+            if ($null -ne $obj) { try { $obj.Dispose() } catch { } }
+        }
+    }
+}
+
+function Update-AgyQuotaTelemetry {
+    # CFG135 P1(b)/R6/T5: 캐시가 신선하면 실행하지 않는다. 실패·타임아웃·파싱 실패는 기존 캐시를
+    # 보존하고 WARN만 남긴다. 성공 시 temp→Move 원자 쓰기(실패 시 .tmp 정리), UTF-8 무BOM.
+    param(
+        [string]$Path,
+        [object]$MaxAgeMinutes = 30,
+        [object]$TimeoutSeconds = 60,
+        [scriptblock]$Runner,
+        [string]$ExecutablePath,
+        [DateTime]$Now = (Get-Date)
+    )
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path)) { $Path = Get-AgyQuotaTelemetryPath }
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+        $maxAge = 30.0
+        $parsedMaxAge = ConvertTo-QuotaPercent -Value $MaxAgeMinutes
+        if ($null -ne $parsedMaxAge) { $maxAge = $parsedMaxAge }
+        $timeout = 60
+        $parsedTimeout = ConvertTo-QuotaPercent -Value $TimeoutSeconds
+        if ($null -ne $parsedTimeout -and $parsedTimeout -gt 0) { $timeout = [int][math]::Ceiling($parsedTimeout) }
+
+        $existing = Read-AgyQuotaTelemetry -Path $Path
+        if ($null -ne $existing) {
+            $existingObserved = ConvertTo-QuotaLocalTime -Value $existing.ObservedAt
+            $nowLocal = ConvertTo-QuotaLocalTime -Value $Now
+            $weeklyExists = Get-QuotaNumberOrNull -Value $existing.WeeklyRemainingPercent
+            $fiveHourExists = Get-QuotaNumberOrNull -Value $existing.FiveHourRemainingPercent
+            if ($null -ne $nowLocal -and $null -ne $existingObserved -and $null -ne $weeklyExists -and $weeklyExists -ge 0 -and $weeklyExists -le 100 -and $null -ne $fiveHourExists -and $fiveHourExists -ge 0 -and $fiveHourExists -le 100) {
+                if ($existingObserved -le $nowLocal.AddMinutes(5) -and ($nowLocal - $existingObserved).TotalMinutes -lt $maxAge) { return $true }
+            }
+        }
+
+        $text = $null
+        if ($null -ne $Runner) {
+            try { $text = & $Runner $ExecutablePath $timeout } catch { $text = $null }
+        } else {
+            $exe = Resolve-AgyExecutablePath -ConfiguredPath $ExecutablePath
+            if ([string]::IsNullOrWhiteSpace($exe)) { $text = $null }
+            else { $text = Invoke-AgyUsageCommand -ExecutablePath $exe -TimeoutSeconds $timeout }
+        }
+        if ($null -eq $text) {
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "agy 쿼터 텔레메트리 갱신 실패 — 기존 캐시를 유지합니다 ($Path)" WARN }
+            return $false
+        }
+        $parsed = ConvertFrom-AgyUsageOutput -Text $text
+        if ($null -eq $parsed) {
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "agy 쿼터 출력 파싱 실패 — 기존 캐시를 유지합니다 ($Path)" WARN }
+            return $false
+        }
+        $telemetry = [ordered]@{
+            weeklyRemainingPercent = $parsed.weeklyRemainingPercent
+            fiveHourRemainingPercent = $parsed.fiveHourRemainingPercent
+            weeklyResetsAt = $parsed.weeklyResetsAt
+            fiveHourResetsAt = $parsed.fiveHourResetsAt
+            observedAt = $Now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+            source = 'agy-usage'
+        }
+        $parent = Split-Path -Parent $Path
+        if (-not [string]::IsNullOrWhiteSpace($parent)) { New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null }
+        $tempPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            [System.IO.File]::WriteAllText($tempPath, ($telemetry | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            Move-Item -LiteralPath $tempPath -Destination $Path -Force -ErrorAction Stop
+        } catch {
+            if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "agy 쿼터 텔레메트리 기록 실패 — 기존 캐시를 유지합니다: $($_.Exception.Message)" WARN }
+            return $false
+        }
+        return $true
+    } catch {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "agy 쿼터 텔레메트리 갱신 예외(무시): $($_.Exception.Message)" WARN }
+        return $false
+    }
+}
+
+function Get-ProviderQuotaState {
+    # CFG135 P2/R3: 남은 쿼터 비율(주간·5시간) 기반 상태 판정. 순수 함수(시각은 -Now로만 받는다).
+    # 반환: { State='low'|'ok'|'unknown'; WeeklyRemaining; FiveHourRemaining; Reason }.
+    param(
+        [ValidateSet('claude','codex','gemini')][string]$Principal,
+        [object]$Policy,
+        [object]$Telemetry,
+        [object]$Now = (Get-Date),
+        [object]$PlanningPolicy
+    )
+    $result = [pscustomobject]@{
+        State = 'unknown'
+        WeeklyRemaining = $null
+        FiveHourRemaining = $null
+        Reason = 'unknown'
+    }
+    $planning = $PlanningPolicy
+    if ($null -eq $planning -and $null -ne $Policy -and $Policy.PSObject.Properties['planningQuotaPolicy'] -and $null -ne $Policy.planningQuotaPolicy) { $planning = $Policy.planningQuotaPolicy }
+    if ($Principal -eq 'claude' -and $null -eq $planning -and $null -ne $Policy -and $Policy.PSObject.Properties['dailyCapPercent']) { $planning = $Policy }
+    if ($null -eq $Policy -or -not $Policy.PSObject.Properties['enabled'] -or $Policy.enabled -ne $true) {
+        $result.Reason = 'policy-disabled'
+        return $result
+    }
+    $nowLocal = ConvertTo-QuotaLocalTime -Value $Now
+    if ($null -eq $nowLocal) { $result.Reason = 'invalid-now'; return $result }
+    if ($null -eq $Telemetry) { $result.Reason = 'no-telemetry'; return $result }
+
+    $weeklyThreshold = 10.0
+    $fiveHourThreshold = 10.0
+    if ($Policy.PSObject.Properties['lowRemainingPercent'] -and $null -ne $Policy.lowRemainingPercent) {
+        $w = Get-QuotaNumberOrNull -Value $Policy.lowRemainingPercent.weekly
+        if ($null -ne $w) { $weeklyThreshold = $w }
+        $f = Get-QuotaNumberOrNull -Value $Policy.lowRemainingPercent.fiveHour
+        if ($null -ne $f) { $fiveHourThreshold = $f }
+    }
+
+    $weeklyRemaining = $null; $fiveHourRemaining = $null; $weeklyUsed = $null; $fiveHourUsed = $null
+    if ($Principal -eq 'claude') {
+        $weeklyUsed = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('SevenDayPercent','sevenDayUsedPercentage','WeeklyUsedPercent')
+        $fiveHourUsed = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('FiveHourPercent','fiveHourUsedPercentage','FiveHourUsedPercent')
+        $weeklyRemainingFromProp = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('WeeklyRemainingPercent','weeklyRemainingPercent')
+        $fiveHourRemainingFromProp = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('FiveHourRemainingPercent','fiveHourRemainingPercent')
+        if ($null -ne $weeklyRemainingFromProp) { $weeklyRemaining = $weeklyRemainingFromProp }
+        elseif ($null -ne $weeklyUsed) { $weeklyRemaining = 100 - $weeklyUsed }
+        if ($null -ne $fiveHourRemainingFromProp) { $fiveHourRemaining = $fiveHourRemainingFromProp }
+        elseif ($null -ne $fiveHourUsed) { $fiveHourRemaining = 100 - $fiveHourUsed }
+    } else {
+        $weeklyRemaining = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('WeeklyRemainingPercent','weeklyRemainingPercent')
+        $fiveHourRemaining = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('FiveHourRemainingPercent','fiveHourRemainingPercent')
+        if ($null -eq $weeklyRemaining) {
+            $wUsed = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('WeeklyUsedPercent','SevenDayPercent')
+            if ($null -ne $wUsed) { $weeklyRemaining = 100 - $wUsed }
+        }
+        if ($null -eq $fiveHourRemaining) {
+            $fUsed = Get-QuotaPercentPropertyValue -Object $Telemetry -Names @('FiveHourUsedPercent','FiveHourPercent')
+            if ($null -ne $fUsed) { $fiveHourRemaining = 100 - $fUsed }
+        }
+    }
+    if ($null -ne $weeklyRemaining -and ($weeklyRemaining -lt 0 -or $weeklyRemaining -gt 100)) { $weeklyRemaining = $null }
+    if ($null -ne $fiveHourRemaining -and ($fiveHourRemaining -lt 0 -or $fiveHourRemaining -gt 100)) { $fiveHourRemaining = $null }
+
+    $maxAge = 360.0
+    if ($Principal -eq 'claude') {
+        if ($null -ne $planning -and $planning.PSObject.Properties['telemetryMaxAgeMinutes']) {
+            $ma = Get-QuotaNumberOrNull -Value $planning.telemetryMaxAgeMinutes
+            if ($null -ne $ma) { $maxAge = $ma }
+        }
+    } elseif ($Policy.PSObject.Properties['telemetryMaxAgeMinutes'] -and $null -ne $Policy.telemetryMaxAgeMinutes) {
+        $ma = Get-QuotaNumberOrNull -Value $Policy.telemetryMaxAgeMinutes.$Principal
+        if ($null -ne $ma) { $maxAge = $ma }
+    }
+
+    $observedRaw = Get-QuotaRawPropertyValue -Object $Telemetry -Names @('ObservedAt','observedAt')
+    $observedLocal = ConvertTo-QuotaLocalTime -Value $observedRaw
+    if ($null -eq $observedLocal) { $result.Reason = 'no-telemetry'; return $result }
+    if ($observedLocal -gt $nowLocal.AddMinutes(5)) { $result.Reason = 'future-telemetry'; return $result }
+    if (($nowLocal - $observedLocal).TotalMinutes -gt $maxAge) { $result.Reason = 'stale-telemetry'; return $result }
+    if ($Principal -eq 'claude') {
+        $boundaryHour = 17
+        if ($null -ne $planning -and $planning.PSObject.Properties['boundaryHour']) {
+            $parsedBoundary = ConvertTo-QuotaPercent -Value $planning.boundaryHour
+            if ($null -ne $parsedBoundary) { $boundaryHour = [int]$parsedBoundary }
+        }
+        $daysSinceSunday = [int]$nowLocal.DayOfWeek
+        $lastWeeklyReset = $nowLocal.Date.AddDays(-$daysSinceSunday).AddHours($boundaryHour)
+        if ($lastWeeklyReset -gt $nowLocal) { $lastWeeklyReset = $lastWeeklyReset.AddDays(-7) }
+        if ($observedLocal -lt $lastWeeklyReset) { $result.Reason = 'stale-telemetry'; return $result }
+    }
+
+    $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt')
+    $fiveHourResetNames = @('FiveHourResetsAt','fiveHourResetsAt')
+    if ($Principal -eq 'codex') {
+        $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt','SecondaryResetsAt','secondaryResetsAt')
+        $fiveHourResetNames = @('FiveHourResetsAt','fiveHourResetsAt','PrimaryResetsAt','primaryResetsAt')
+    } elseif ($Principal -eq 'claude') {
+        $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt','SevenDayReset')
+    }
+    $weeklyResetTime = ConvertTo-QuotaResetTime -Value (Get-QuotaRawPropertyValue -Object $Telemetry -Names $weeklyResetNames)
+    $fiveHourResetTime = ConvertTo-QuotaResetTime -Value (Get-QuotaRawPropertyValue -Object $Telemetry -Names $fiveHourResetNames)
+    if ($null -ne $weeklyResetTime -and $weeklyResetTime -le $nowLocal) { $weeklyRemaining = $null }
+    if ($null -ne $fiveHourResetTime -and $fiveHourResetTime -le $nowLocal) { $fiveHourRemaining = $null }
+
+    $result.WeeklyRemaining = $weeklyRemaining
+    $result.FiveHourRemaining = $fiveHourRemaining
+
+    if ($Principal -eq 'claude' -and $null -ne $planning -and $planning.enabled -eq $true) {
+        $decisionPercent = $weeklyUsed
+        if ($null -eq $decisionPercent -and $null -ne $weeklyRemaining) { $decisionPercent = 100 - $weeklyRemaining }
+        $decision = Get-QuotaPlanningDecision -Policy $planning -SevenDayPercent $decisionPercent -ObservedAt $observedRaw -Now $Now
+        if ($decision.Reason -in @('stale-telemetry','future-telemetry','invalid-now')) {
+            $result.Reason = $decision.Reason
+            return $result
+        }
+        if ($decision.Source -eq 'quota-policy' -and $decision.Reason -in @('over-cap','hard-cap')) {
+            $result.State = 'low'
+            $result.Reason = $decision.Reason
+            return $result
+        }
+    }
+
+    if ($null -eq $weeklyRemaining -and $null -eq $fiveHourRemaining) {
+        $result.Reason = 'expired-telemetry'
+        return $result
+    }
+    if ($null -ne $weeklyRemaining -and $weeklyRemaining -le $weeklyThreshold) {
+        $result.State = 'low'
+        $result.Reason = 'low-weekly'
+        return $result
+    }
+    if ($null -ne $fiveHourRemaining -and $fiveHourRemaining -le $fiveHourThreshold) {
+        $result.State = 'low'
+        $result.Reason = 'low-five-hour'
+        return $result
+    }
+    $result.State = 'ok'
+    $result.Reason = 'ok'
+    return $result
+}
+
+function Get-QuotaPrincipalForAdapter {
+    param([string]$Adapter)
+    switch ($Adapter) {
+        'claude' { return 'claude' }
+        'codex' { return 'codex' }
+        'antigravity' { return 'gemini' }
+        'gemini' { return 'gemini' }
+        default { return $null }
+    }
+}
+
+function Resolve-QuotaPreemptedChain {
+    # CFG135 P3/R5: 유효 슬롯(프로필 체인)의 시작점을 쿼터 상태로 이동한다. 마지막 슬롯은 항상 보존한다.
+    # 반환: ProfileNames/Slots(남은 체인), Preempted{from,to,reason}, Unknown, Principal, State,
+    #       WeeklyRemaining/FiveHourRemaining/FromModel/ToModel.
+    param(
+        [string[]]$ProfileNames,
+        [object]$Config,
+        [object]$Policy,
+        [hashtable]$Telemetry,
+        [object]$PlanningPolicy,
+        [DateTime]$Now = (Get-Date)
+    )
+    $slots = @()
+    foreach ($name in @($ProfileNames)) {
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        $p = $null
+        if ($null -ne $Config -and $null -ne $Config.profiles) { $p = $Config.profiles.$name }
+        if ($null -eq $p) { continue }
+        $slots += [pscustomobject]@{ Name = [string]$name; Adapter = [string]$p.adapter; Model = [string]$p.model }
+    }
+    $originalFirst = $null
+    if ($slots.Count -gt 0) { $originalFirst = $slots[0] }
+    $preempt = $null
+    $unknown = $false
+    $lastState = $null
+    $preemptState = $null
+    $lastPrincipal = $null
+    $preemptPrincipal = $null
+    $policyEnabled = ($null -ne $Policy -and $null -ne $Policy.PSObject.Properties['enabled'] -and $Policy.enabled -eq $true)
+    if ($policyEnabled -and $slots.Count -gt 1) {
+        while ($slots.Count -gt 1) {
+            $first = $slots[0]
+            $principal = Get-QuotaPrincipalForAdapter -Adapter $first.Adapter
+            if ([string]::IsNullOrWhiteSpace($principal)) { break }
+            $telem = $null
+            if ($null -ne $Telemetry -and $Telemetry.ContainsKey($principal)) { $telem = $Telemetry[$principal] }
+            $state = Get-ProviderQuotaState -Principal $principal -Policy $Policy -Telemetry $telem -Now $Now -PlanningPolicy $PlanningPolicy
+            $lastState = $state
+            $lastPrincipal = $principal
+            if ($state.State -eq 'low') {
+                if ($null -eq $preemptState) { $preemptState = $state; $preemptPrincipal = $principal }
+                $slots = @($slots | Select-Object -Skip 1)
+                $newFirst = $slots[0]
+                $preempt = [ordered]@{ from = $originalFirst.Name; to = $newFirst.Name; reason = [string]$state.Reason }
+                continue
+            }
+            if ($state.State -eq 'unknown') { $unknown = $true }
+            break
+        }
+    }
+    $remainingNames = @($slots | ForEach-Object { $_.Name })
+    $toSlot = $null
+    if ($slots.Count -gt 0) { $toSlot = $slots[0] }
+    $displayState = $preemptState
+    if ($null -eq $displayState) { $displayState = $lastState }
+    $displayPrincipal = $preemptPrincipal
+    if ([string]::IsNullOrWhiteSpace($displayPrincipal)) { $displayPrincipal = $lastPrincipal }
+    return [pscustomobject]@{
+        ProfileNames = $remainingNames
+        Slots = @($slots)
+        Preempted = $preempt
+        Unknown = $unknown
+        Principal = $displayPrincipal
+        State = $lastState
+        WeeklyRemaining = if ($null -ne $displayState) { $displayState.WeeklyRemaining } else { $null }
+        FiveHourRemaining = if ($null -ne $displayState) { $displayState.FiveHourRemaining } else { $null }
+        FromModel = if ($null -ne $originalFirst) { $originalFirst.Model } else { $null }
+        ToModel = if ($null -ne $toSlot) { $toSlot.Model } else { $null }
     }
 }
 

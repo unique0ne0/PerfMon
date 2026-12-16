@@ -1500,6 +1500,7 @@ function Dispatch-Stage {
     param([string]$Stage, [string]$PromptOverride)
     $config = $StageConfig[$Stage]
     $logRel = $config.LogFile
+    $quotaPreempted = $null
 
     # 컨텍스트 측정은 순수 관측이다 — 여기서 난 예외로 파이프라인이 멈춰서는 안 된다.
     try { Measure-ContextBytes -Stage $Stage } catch { Write-Log "[context-size] 측정 실패(무시하고 진행): $($_.Exception.Message)" WARN }
@@ -1512,7 +1513,7 @@ function Dispatch-Stage {
     if (-not $allowed.Allowed) {
         $failureReason = "디스패치 거부: $($allowed.Reason)"
         Write-Log "❌ [$Stage] $failureReason" ERROR
-        return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null }
+        return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null; QuotaPreempted = $quotaPreempted }
     }
 
     $models = Resolve-ModelChain -Config $config -Stage $Stage
@@ -1566,15 +1567,68 @@ function Dispatch-Stage {
             }
             Write-AtomicJson -Path $blockedPath -Value $blockedValue -Depth 6
             try { [System.Console]::Beep() } catch { }
-            return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null }
+            return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null; QuotaPreempted = $quotaPreempted }
         }
         $failureReason = '모델 체인이 비어 있음 — 단계 구성 오류'
         Write-Log "❌ [$Stage] $failureReason" ERROR
-        return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null }
+        return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null; QuotaPreempted = $quotaPreempted }
     }
 
     if ($DryRun) {
         return (Show-StageDryRun -Stage $Stage -Config $config -LogRel $logRel -PromptOverride $PromptOverride -Model $models[0] -BypassToolPermissions $BypassToolPermissions)
+    }
+    # CFG135(R1/P3/R2): 실제 qa·integration 실행 직전에만 Claude 프로브와 agy 텔레메트리 갱신을
+    # 수행하고, 남은 쿼터가 낮으면 같은 체인의 다음 프로필부터 시작한다. Resolve-DispatchPlan(순수
+    # 계획)·-DryRun·impl 경로에서는 외부 호출·캐시 덮어쓰기를 하지 않는다.
+    if ($Stage -in @('qa', 'integration')) {
+        try {
+            $quotaProfileConfig = $script:ProfileConfig
+            if ($null -ne $quotaProfileConfig) {
+                $planningPolicy = $quotaProfileConfig.planningQuotaPolicy
+                $providerPolicy = $quotaProfileConfig.providerQuotaPolicy
+                if ($null -ne $planningPolicy -and $planningPolicy.enabled -eq $true -and $planningPolicy.probeEnabled -eq $true) {
+                    $null = Update-ClaudeQuotaTelemetry -Path (Get-QuotaTelemetryPath) -Policy $planningPolicy
+                }
+                if ($null -ne $providerPolicy -and $providerPolicy.enabled -eq $true) {
+                    $agyMaxAge = 30
+                    $parsedAgyMaxAge = ConvertTo-QuotaPercent -Value $providerPolicy.telemetryMaxAgeMinutes.gemini
+                    if ($null -ne $parsedAgyMaxAge) { $agyMaxAge = $parsedAgyMaxAge }
+                    $agyTimeout = 60
+                    $parsedAgyTimeout = ConvertTo-QuotaPercent -Value $providerPolicy.agyUsageTimeoutSeconds
+                    if ($null -ne $parsedAgyTimeout -and $parsedAgyTimeout -gt 0) { $agyTimeout = $parsedAgyTimeout }
+                    $null = Update-AgyQuotaTelemetry -Path (Get-AgyQuotaTelemetryPath) -MaxAgeMinutes $agyMaxAge -TimeoutSeconds $agyTimeout
+                    $profileNames = @()
+                    if ($config.ContainsKey('ProfileChain')) { $profileNames = @($config.ProfileChain) }
+                    if ($profileNames.Count -gt 0) {
+                        $quotaTelemetry = @{
+                            claude = Read-QuotaTelemetry -Path (Get-QuotaTelemetryPath)
+                            codex = Read-CodexQuotaTelemetry
+                            gemini = Read-AgyQuotaTelemetry -Path (Get-AgyQuotaTelemetryPath)
+                        }
+                        $preempt = Resolve-QuotaPreemptedChain -ProfileNames $profileNames -Config $quotaProfileConfig -Policy $providerPolicy -Telemetry $quotaTelemetry -PlanningPolicy $planningPolicy -Now (Get-Date)
+                        if ($null -ne $preempt.Preempted) {
+                            $quotaPreempted = $preempt.Preempted
+                            $config.ModelChain = @($preempt.Slots | ForEach-Object { $_.Model })
+                            $config.AdapterChain = @($preempt.Slots | ForEach-Object { $_.Adapter })
+                            $config.ProfileChain = @($preempt.ProfileNames)
+                            $config.Adapter = $config.AdapterChain[0]
+                            $config.Model = $config.ModelChain[0]
+                            if ($config.Adapter -eq 'antigravity' -and -not $config.ProjectId) { $config.ProjectId = Resolve-AntigravityProjectId -RepositoryRoot $RepoRoot }
+                            $models = Resolve-ModelChain -Config $config -Stage $Stage
+                            $quotaCulture = [Globalization.CultureInfo]::InvariantCulture
+                            $weeklyText = if ($null -ne $preempt.WeeklyRemaining) { ([double]$preempt.WeeklyRemaining).ToString('0.####', $quotaCulture) } else { 'unknown' }
+                            $fiveHourText = if ($null -ne $preempt.FiveHourRemaining) { ([double]$preempt.FiveHourRemaining).ToString('0.####', $quotaCulture) } else { 'unknown' }
+                            Write-Log ("쿼터 사전 전환: {0}({1}) → {2}({3}) — {4} 주간 남은 {5}% / 5시간 남은 {6}%" -f $preempt.Preempted.from, $preempt.FromModel, $preempt.Preempted.to, $preempt.ToModel, $preempt.Principal, $weeklyText, $fiveHourText) INFO
+                        } elseif ($preempt.Unknown) {
+                            $unknownReason = if ($preempt.State) { [string]$preempt.State.Reason } else { 'unknown' }
+                            Write-Log ("쿼터 사전 전환 판정 불가: {0} ({1}) — 현행 체인 유지" -f $Stage, $unknownReason) INFO
+                        }
+                    }
+                }
+            }
+        } catch {
+            Write-Log "쿼터 사전 전환 판정 실패(무시하고 현행 체인으로 진행): $($_.Exception.Message)" WARN
+        }
     }
     $cycle = Initialize-StageDispatch -Stage $Stage -Config $config -LogRel $logRel
     # CFG073: QA agent가 추측하지 않도록, cycle을 할당한 뒤 실제 값을 기본 프롬프트에 넣는다.
@@ -1640,7 +1694,7 @@ function Dispatch-Stage {
     Invoke-SessionHealthCheck -Stage $Stage
     $preflight = Invoke-StagePreflightGate -Stage $Stage -config $config -Cycle $cycle -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
     if ($preflight.Abort) {
-        return @{ Success = $false; FailureReason = $preflight.Reason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id }
+        return @{ Success = $false; FailureReason = $preflight.Reason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; QuotaPreempted = $quotaPreempted }
     }
 
     # CFG097: impl 단계 전 바이트 스냅샷 — 라우터·packets/*와 시작 시점 더티 파일을 리포 밖에 보존한다.
@@ -1789,7 +1843,9 @@ function Dispatch-Stage {
                 }
             }
             if ($outcome -eq 'approval_required') {
-                return (Complete-StageApprovalRequired -Stage $Stage -config $config -Cycle $cycle -AttemptNumber $attemptNumber -Model $model -AttemptLog $attemptLog -LogRel $logRel -qaDispatchedAt $qaDispatchedAt -Evidence $attemptResult.ApprovalEvidence)
+                $approvalResult = Complete-StageApprovalRequired -Stage $Stage -config $config -Cycle $cycle -AttemptNumber $attemptNumber -Model $model -AttemptLog $attemptLog -LogRel $logRel -qaDispatchedAt $qaDispatchedAt -Evidence $attemptResult.ApprovalEvidence
+                if ($approvalResult -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $approvalResult['QuotaPreempted'] = $quotaPreempted }
+                return $approvalResult
             }
             if ($outcome -eq 'provider_timeout') {
                 $resume = Resume-ProviderTimeout -Stage $Stage -config $config -Cycle $cycle -Attempt $attemptResult -AttemptNumber $attemptNumber -Model $model -AttemptLog $attemptLog -ContinuationCount $continuationCount -LogicalHardLimit $logicalHardLimit -LogicalAbsoluteDeadline $logicalAbsoluteDeadline
@@ -1859,9 +1915,9 @@ function Dispatch-Stage {
     }
 
     $failure = Complete-StageFailure -Stage $Stage -Cycle $cycle -Outcome $outcome -AttemptFailures $attemptFailures -Before $before -Model $model -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
-    if ($null -ne $failure) { return $failure }
+    if ($null -ne $failure) { if ($failure -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $failure['QuotaPreempted'] = $quotaPreempted }; return $failure }
     $exitFailure = Complete-StageExitFailure -Stage $Stage -Cycle $cycle -Exit $exit -LogRel $logRel -Model $model -qaDispatchedAt $qaDispatchedAt
-    if ($null -ne $exitFailure) { return $exitFailure }
+    if ($null -ne $exitFailure) { if ($exitFailure -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $exitFailure['QuotaPreempted'] = $quotaPreempted }; return $exitFailure }
 
     $verifyResult = Invoke-VerifyGate -Stage $Stage
     if (-not $verifyResult.Success) {
@@ -1875,7 +1931,7 @@ function Dispatch-Stage {
         if ($verifyResult.Retried) { $failReason = "$failReason (auto-retry also failed)" }
         Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
         Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
-        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null }
+        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null; QuotaPreempted = $quotaPreempted }
     }
 
     # CFG131(P2): verify를 통과했어도 Integration은 이번 attempt에서 새로 쓴 verdict='pass'가 있어야
@@ -1916,7 +1972,7 @@ function Dispatch-Stage {
             Write-Log "⛔ [integration] Integration verdict 미통과 — 완료 정리 금지 ($($gate.Reason))" ERROR
             Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
             Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
-            return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true }
+            return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true; QuotaPreempted = $quotaPreempted }
         }
     }
 
@@ -1940,7 +1996,7 @@ function Dispatch-Stage {
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
     Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter
-    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict }
+    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; QuotaPreempted = $quotaPreempted }
 }
 
 function Test-LiveStageActivity {
@@ -2483,10 +2539,12 @@ function Resolve-DispatchPlan {
     $qaSlots = Resolve-StageProfileSlots -ProfileNames $qaChainNames -Config $profileConfig -ImplementerFamilies $implFamilies -Stage 'qa'
     if ($qaSlots.Count -eq 0) {
         $resolvedStageConfig.qa.ModelChain = @()
+        $resolvedStageConfig.qa.ProfileChain = @()
         Write-Log "❌ [qa] 구현자와 family가 겹치지 않는 QA 후보가 없음 — 사람 개입 필요 (구현 family: $($implFamilies -join ', '))" ERROR
     } else {
         $resolvedStageConfig.qa.ModelChain = @($qaSlots | ForEach-Object { $_.Model })
         $resolvedStageConfig.qa.AdapterChain = @($qaSlots | ForEach-Object { $_.Adapter })
+        $resolvedStageConfig.qa.ProfileChain = @($qaSlots | ForEach-Object { $_.Name })
         $resolvedStageConfig.qa.Adapter = $qaSlots[0].Adapter
         $resolvedStageConfig.qa.Model = $qaSlots[0].Model
     }
@@ -2496,10 +2554,12 @@ function Resolve-DispatchPlan {
     $integrationSlots = Resolve-StageProfileSlots -ProfileNames $integrationChainNames -Config $profileConfig -Stage 'integration'
     if ($integrationSlots.Count -eq 0) {
         $resolvedStageConfig.integration.ModelChain = @()
+        $resolvedStageConfig.integration.ProfileChain = @()
         Write-Log "❌ [integration] Integration 후보를 하나도 해석하지 못함 — 사람 개입 필요" ERROR
     } else {
         $resolvedStageConfig.integration.ModelChain = @($integrationSlots | ForEach-Object { $_.Model })
         $resolvedStageConfig.integration.AdapterChain = @($integrationSlots | ForEach-Object { $_.Adapter })
+        $resolvedStageConfig.integration.ProfileChain = @($integrationSlots | ForEach-Object { $_.Name })
         $resolvedStageConfig.integration.Adapter = $integrationSlots[0].Adapter
         $resolvedStageConfig.integration.Model = $integrationSlots[0].Model
     }
@@ -2832,7 +2892,15 @@ function Invoke-DispatchChain {
             if ($result -is [System.Collections.IDictionary] -and $result.Contains('VerifyPassed') -and $null -ne $result['VerifyPassed']) {
                 $verifyPassedValue = [bool]$result['VerifyPassed']
             }
-            $chainStages += [ordered]@{ stage = $stage; success = [bool]$result.Success; failureReason = $result.FailureReason; verifyPassed = $verifyPassedValue; logPath = $StageConfig[$stage].LogFile }
+            $stageSummaryEntry = [ordered]@{ stage = $stage; success = [bool]$result.Success; failureReason = $result.FailureReason; verifyPassed = $verifyPassedValue; logPath = $StageConfig[$stage].LogFile }
+            $stageQuotaPreempted = $null
+            if ($result -is [System.Collections.IDictionary]) {
+                if ($result.Contains('QuotaPreempted')) { $stageQuotaPreempted = $result['QuotaPreempted'] }
+            } elseif ($null -ne $result -and $result.PSObject.Properties['QuotaPreempted']) {
+                $stageQuotaPreempted = $result.QuotaPreempted
+            }
+            if ($null -ne $stageQuotaPreempted) { $stageSummaryEntry.quotaPreempted = $stageQuotaPreempted }
+            $chainStages += $stageSummaryEntry
             if ($stage -eq 'integration') {
                 $chainIntegrationVerdict = $null
                 if ($result -is [System.Collections.IDictionary] -and $result.Contains('IntegrationVerdict')) { $chainIntegrationVerdict = $result['IntegrationVerdict'] }
