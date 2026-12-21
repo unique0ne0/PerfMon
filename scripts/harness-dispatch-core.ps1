@@ -660,29 +660,120 @@ function Restore-RouterOutOfScopeRows {
     return @{ Changed = ($original -ne $rebuilt); Tasks = @($offending); OutputLines = @($out); ExemptedTasks = @($exempted); Warnings = @($warnings) }
 }
 
+function Get-ImplPollutionRetryNotice {
+    # CFG136(R2): 재시도 프롬프트 문구를 실제 차단 사유(인코딩 오염 / 범위 밖 변경)별로 만든다.
+    # 신규 필드가 없는 레거시 결과 객체는 Kind로 폴백한다(source→인코딩, packet/router→범위 밖).
+    param($PollutionResult)
+    $encodingNotice = '직전 시도가 인코딩 오염으로 복원됐다 — 기존 파일 BOM 유무 보존(.ps1만 BOM, .md/.json은 No-BOM), 파일 전체 재작성 금지, 편집은 부분 치환만 해라.'
+    $scopeNotice = '직전 시도에서 이 작업 범위 밖의 신규 패킷/라우터 행 변경이 격리됐다 — 다른 패킷·라우터 타 행을 만들거나 고치지 마라.'
+
+    $hasEncodingField = $false
+    $hasScopeField = $false
+    $hasEncoding = $false
+    $hasScope = $false
+    $kind = 'none'
+    $reasons = @()
+    $retryFiles = @()
+    if ($null -ne $PollutionResult) {
+        if ($PollutionResult -is [System.Collections.IDictionary]) {
+            $hasEncodingField = $PollutionResult.Contains('HasEncodingPollution')
+            $hasScopeField = $PollutionResult.Contains('HasScopePollution')
+            if ($hasEncodingField) { $hasEncoding = [bool]$PollutionResult['HasEncodingPollution'] }
+            if ($hasScopeField) { $hasScope = [bool]$PollutionResult['HasScopePollution'] }
+            if ($PollutionResult.Contains('BlockingReasons')) { $reasons = @($PollutionResult['BlockingReasons']) }
+            if ($PollutionResult.Contains('RetryFiles')) { $retryFiles = @($PollutionResult['RetryFiles']) }
+            if ($PollutionResult.Contains('Kind')) { $kind = [string]$PollutionResult['Kind'] }
+        } else {
+            $names = @($PollutionResult.PSObject.Properties.Name)
+            $hasEncodingField = ($names -contains 'HasEncodingPollution')
+            $hasScopeField = ($names -contains 'HasScopePollution')
+            if ($hasEncodingField) { $hasEncoding = [bool]$PollutionResult.HasEncodingPollution }
+            if ($hasScopeField) { $hasScope = [bool]$PollutionResult.HasScopePollution }
+            if ($names -contains 'BlockingReasons') { $reasons = @($PollutionResult.BlockingReasons) }
+            if ($names -contains 'RetryFiles') { $retryFiles = @($PollutionResult.RetryFiles) }
+            if ($names -contains 'Kind') { $kind = [string]$PollutionResult.Kind }
+        }
+    }
+    if (-not $hasEncodingField -and -not $hasScopeField) {
+        if ($kind -eq 'source') { $hasEncoding = $true }
+        elseif ($kind -in @('packet', 'router')) { $hasScope = $true }
+    }
+    if (-not $hasEncoding -and -not $hasScope) {
+        if ($PollutionResult -and [bool]$PollutionResult.Polluted) { $hasEncoding = $true }
+    }
+
+    $parts = @()
+    if ($hasEncoding) { $parts += $encodingNotice }
+    if ($hasScope) { $parts += $scopeNotice }
+    $notice = @($parts) -join ' '
+    $retryList = @($retryFiles | Where-Object { $_ })
+    if ($retryList.Count -gt 0) {
+        $label = if ($reasons -match '^삭제 파일 복원:') { '다음 파일을 복원했다' } else { '다음 파일만 인코딩 오염으로 되돌렸다' }
+        $notice = "$notice ${label}: $($retryList -join ', ') — 이 파일만 부분 치환으로 다시 고쳐라."
+    } elseif ($hasScope -and -not $hasEncoding) {
+        # 범위 밖 차단만 있는 경우에는 인코딩 문구가 나가지 않아야 한다(T3).
+        $notice = $notice.Trim()
+    }
+    $reasonList = @($reasons | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($reasonList.Count -gt 0) {
+        $notice = "$notice 사유: $(@($reasonList) -join '; ')"
+    }
+    return $notice
+}
+
 function Test-PlanningCreatedPacketRow {
-    # 설계6 보조 휴리스틱: 라우터에 해당 행이 있고 상태가 WAITING이며 대응 패킷이 From: 기획팀이면
-    # 구현 실행 창 중 기획팀이 준비한 후속 패킷으로 본다(오탐 방지). 정본은 CFG084 허용 목록이다.
-    param([string]$TaskId)
+    # CFG084/CFG136: 라우터에 해당 행이 있고 대응 패킷이 기획팀이 만든 것이면 구현 실행 창 중
+    # 기획팀이 준비한 후속 패킷으로 본다(오탐 방지). 정본은 CFG084 허용 목록이다.
+    # CFG136(R1): 복원 전 스냅샷(-RouterLines·-BaselineTaskIds)을 주면 prestage 기준선에 없던
+    # 신규 행 + 상태 WAITING|ACTIVE + `From: 기획팀...`(뒤에 /모델명·(모델) 허용)을 면제한다.
+    # 기준선을 넘기지 않으면 기존 계약(WAITING만 인정)을 유지한다(CFG126 테스트 호환).
+    param(
+        [string]$TaskId,
+        [string[]]$RouterLines,
+        [string[]]$BaselineTaskIds,
+        [string]$BaselinePacketDir,
+        [string]$PacketName,
+        [int]$StatusIndex = -1
+    )
     if ([string]::IsNullOrWhiteSpace($TaskId)) { return $false }
     $norm = Get-NormalizedTaskId -TaskId $TaskId
-    $routerPath = Resolve-RepoPath '.agents/briefs/handoff-log.md'
-    if (-not (Test-Path -LiteralPath $routerPath)) { return $false }
-    $status = $null
-    $routerLines = @(Get-Content -LiteralPath $routerPath -Encoding UTF8)
-    $statusIndex = Get-RouterStatusColumnIndex -Lines $routerLines
-    foreach ($line in $routerLines) {
-        $info = Get-RouterRowInfo -Line $line -StatusIndex $statusIndex
-        if ($info -and (Get-NormalizedTaskId -TaskId $info.TaskId) -eq $norm) { $status = $info.Status; break }
+    $hasRouterLines = $PSBoundParameters.ContainsKey('RouterLines')
+    $hasBaseline = $PSBoundParameters.ContainsKey('BaselineTaskIds')
+    $lines = @()
+    if ($hasRouterLines) {
+        $lines = @($RouterLines)
+    } else {
+        $routerPath = Resolve-RepoPath '.agents/briefs/handoff-log.md'
+        if (-not (Test-Path -LiteralPath $routerPath)) { return $false }
+        $lines = @(Get-Content -LiteralPath $routerPath -Encoding UTF8)
     }
-    if ($status -ne 'WAITING') { return $false }
+    if ($lines.Count -eq 0) { return $false }
+    if ($StatusIndex -lt 0) { $StatusIndex = Get-RouterStatusColumnIndex -Lines $lines }
+    if ($hasBaseline) {
+        $baselineNorm = @($BaselineTaskIds | Where-Object { $_ } | ForEach-Object { Get-NormalizedTaskId -TaskId $_ })
+        if ($baselineNorm -contains $norm) { return $false }
+    }
+    $status = $null
+    foreach ($line in $lines) {
+        $info = Get-RouterRowInfo -Line $line -StatusIndex $StatusIndex
+        if ($info -and (Get-NormalizedTaskId -TaskId $info.TaskId) -eq $norm) { $status = ([string]$info.Status).Trim(); break }
+    }
+    if ($null -eq $status) { return $false }
+    $statusNorm = $status.ToUpperInvariant()
+    if ($hasBaseline) {
+        if ($statusNorm -notin @('WAITING', 'ACTIVE')) { return $false }
+    } else {
+        if ($statusNorm -ne 'WAITING') { return $false }
+    }
     $packetDir = Resolve-RepoPath '.agents/briefs/packets'
     if (-not (Test-Path -LiteralPath $packetDir)) { return $false }
     foreach ($f in @(Get-ChildItem -LiteralPath $packetDir -File -Filter '*.md' -ErrorAction SilentlyContinue)) {
+        if ($PacketName -and $f.Name -ne $PacketName) { continue }
+        if ($BaselinePacketDir -and (Test-Path -LiteralPath (Join-Path $BaselinePacketDir $f.Name))) { continue }
         $prefix = ($f.BaseName -split '-')[0]
         if ((Get-NormalizedTaskId -TaskId $prefix) -ne $norm) { continue }
         $text = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
-        if ($text -match '(?m)^-\s*From:\s*기획팀\s*$') { return $true }
+        if ($text -match '(?m)^-\s*From:\s*기획팀(?:\s|/|\(|$)') { return $true }
     }
     return $false
 }
@@ -709,6 +800,7 @@ function Invoke-ImplPollutionRestore {
     )
     $result = [ordered]@{
         Polluted = $false; Reason = $null; Kind = 'none'
+        HasEncodingPollution = $false; HasScopePollution = $false; BlockingReasons = @()
         Restored = @(); Quarantined = @(); Exempted = @(); EvidencePath = $null
         Normalized = @(); RetryFiles = @()
     }
@@ -729,11 +821,33 @@ function Invoke-ImplPollutionRestore {
     $fileDetails = New-Object System.Collections.Generic.List[object]
     $routerRowTasks = $null
     $selfPacketIntact = $true
+    $hasEncodingPollution = $false
+    $hasScopePollution = $false
+
+    # ── CFG136(R1): 라우터 복원/BOM 정규화 전 스냅샷을 메모리에 캡처한다. 라우터 분기와 패킷
+    #    분기 모두 이 복원 전 행 목록·prestage 기준선 행 ID로 면제를 판정해야 신규 기획 행이
+    #    먼저 복원돼 사라지는 오판(f4)을 막을 수 있다. ──
+    $routerAbs = Join-Path $repo ($routerRel -replace '/', '\')
+    $routerBaseAbs = Join-Path $Prestage.Root ($routerRel -replace '/', '\')
+    $basePacketDir = Join-Path $Prestage.Root $packetPrefix
+    $routerSnapshotLines = @()
+    $routerSnapshotStatusIndex = 2
+    $baselineRowIds = @()
+    if (Test-Path -LiteralPath $routerAbs) {
+        $routerSnapshotLines = @(Get-Content -LiteralPath $routerAbs -Encoding UTF8)
+        $routerSnapshotStatusIndex = Get-RouterStatusColumnIndex -Lines $routerSnapshotLines
+    }
+    if (Test-Path -LiteralPath $routerBaseAbs) {
+        $baseRouterLines = @(Get-Content -LiteralPath $routerBaseAbs -Encoding UTF8)
+        $baseStatusIndex = Get-RouterStatusColumnIndex -Lines $baseRouterLines
+        foreach ($bl in $baseRouterLines) {
+            $bi = Get-RouterRowInfo -Line $bl -StatusIndex $baseStatusIndex
+            if ($bi) { $baselineRowIds += (Get-NormalizedTaskId -TaskId $bi.TaskId) }
+        }
+    }
 
     # ── 라우터: 바이트 무변경이면 검사 생략, BOM 전용은 현장 정규화, 그 외 인코딩 오염은 전체 복원,
     #    내용 차이는 행 선별 복원(타 작업 행만) ──
-    $routerAbs = Join-Path $repo ($routerRel -replace '/', '\')
-    $routerBaseAbs = Join-Path $Prestage.Root ($routerRel -replace '/', '\')
     $curRouter = Get-FileByteFacts -Path $routerAbs
     $baseRouter = Get-FileByteFacts -Path $routerBaseAbs
     $routerBlocking = $false
@@ -749,6 +863,7 @@ function Invoke-ImplPollutionRestore {
                     Restore-ImplFileFromPrestage -RelPath $routerRel -Prestage $Prestage -TaskId $TaskId -Cycle $Cycle
                     $restored.Add($routerRel); $quarantined.Add($routerRel); $kinds.Add('router')
                     $blockingReasons.Add("라우터 인코딩 오염 — BOM 제거 실패(파일 잠김): $routerRel")
+                    $hasEncodingPollution = $true
                     $fileDetails.Add([ordered]@{ path = $routerRel; kind = 'router'; change = 'encoding'; reasons = @($routerEnc.Reasons) })
                     $routerBlocking = $true
                 }
@@ -756,24 +871,20 @@ function Invoke-ImplPollutionRestore {
                 Restore-ImplFileFromPrestage -RelPath $routerRel -Prestage $Prestage -TaskId $TaskId -Cycle $Cycle
                 $restored.Add($routerRel); $quarantined.Add($routerRel); $kinds.Add('router')
                 $blockingReasons.Add("라우터 인코딩 오염: $($routerEnc.Reasons -join ', ')")
+                $hasEncodingPollution = $true
                 $fileDetails.Add([ordered]@{ path = $routerRel; kind = 'router'; change = 'encoding'; reasons = @($routerEnc.Reasons) })
                 $routerBlocking = $true
             }
         }
         if (-not $routerBlocking) {
             $exemptTasks = New-Object System.Collections.Generic.List[string]
-            $baseRowIds = @()
-            foreach ($bl in @(Get-Content -LiteralPath $routerBaseAbs -Encoding UTF8)) {
-                $bi = Get-RouterRowInfo -Line $bl
-                if ($bi) { $baseRowIds += (Get-NormalizedTaskId -TaskId $bi.TaskId) }
-            }
-            foreach ($cl in @(Get-Content -LiteralPath $routerAbs -Encoding UTF8)) {
-                $ci = Get-RouterRowInfo -Line $cl
+            foreach ($cl in $routerSnapshotLines) {
+                $ci = Get-RouterRowInfo -Line $cl -StatusIndex $routerSnapshotStatusIndex
                 if (-not $ci) { continue }
                 $cNorm = Get-NormalizedTaskId -TaskId $ci.TaskId
-                if ($baseRowIds -contains $cNorm) { continue }
+                if ($baselineRowIds -contains $cNorm) { continue }
                 $allow = @($allowlist | Where-Object { $_.kind -eq 'router' -and (Get-NormalizedTaskId -TaskId $_.key) -eq $cNorm }).Count -gt 0
-                if ($allow -or (Test-PlanningCreatedPacketRow -TaskId $ci.TaskId)) {
+                if ($allow -or (Test-PlanningCreatedPacketRow -TaskId $ci.TaskId -BaselinePacketDir $basePacketDir -RouterLines $routerSnapshotLines -BaselineTaskIds $baselineRowIds -StatusIndex $routerSnapshotStatusIndex)) {
                     $exemptTasks.Add($ci.TaskId); $exempted.Add($ci.TaskId)
                 }
             }
@@ -794,7 +905,7 @@ function Invoke-ImplPollutionRestore {
 
     # ── 패킷: 신규는 면제(기획팀) 아니면 quarantine, 기존은 변조 시 복원(자기 패킷은 BOM 전용 정규화) ──
     $packetDirAbs = Join-Path $repo ($packetPrefix.TrimEnd('/') -replace '/', '\')
-    $basePacketDir = Join-Path $Prestage.Root ($packetPrefix.TrimEnd('/') -replace '/', '\')
+
     if (Test-Path -LiteralPath $packetDirAbs) {
         foreach ($f in @(Get-ChildItem -LiteralPath $packetDirAbs -File -ErrorAction SilentlyContinue)) {
             $rel = $packetPrefix + $f.Name
@@ -802,7 +913,7 @@ function Invoke-ImplPollutionRestore {
             $isSelf = ((Get-NormalizedTaskId -TaskId (($f.BaseName -split '-')[0])) -eq $normSelf)
             if (-not (Test-Path -LiteralPath $baseAbs -PathType Leaf)) {
                 $allow = @($allowlist | Where-Object { $_.kind -eq 'packet' -and $_.key -eq $f.Name }).Count -gt 0
-                if ($allow -or (Test-PlanningCreatedPacketRow -TaskId (($f.BaseName -split '-')[0]))) {
+                if ($allow -or (Test-PlanningCreatedPacketRow -TaskId (($f.BaseName -split '-')[0]) -PacketName $f.Name -RouterLines $routerSnapshotLines -BaselineTaskIds $baselineRowIds -StatusIndex $routerSnapshotStatusIndex)) {
                     $exempted.Add($rel)
                     $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'new'; exempted = $true })
                     continue
@@ -810,6 +921,7 @@ function Invoke-ImplPollutionRestore {
                 $null = Move-ImplFileToQuarantine -SourceAbs $f.FullName -RelPath $rel -TaskId $TaskId -Cycle $Cycle
                 $quarantined.Add($rel); $kinds.Add('packet')
                 $blockingReasons.Add("신규 패킷 생성 ($($f.Name))")
+                $hasScopePollution = $true
                 $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'new'; exempted = $false })
                 continue
             }
@@ -829,6 +941,7 @@ function Invoke-ImplPollutionRestore {
                             Restore-ImplFileFromPrestage -RelPath $rel -Prestage $Prestage -TaskId $TaskId -Cycle $Cycle
                             $restored.Add($rel); $quarantined.Add($rel); $kinds.Add('packet')
                             $blockingReasons.Add("자기 패킷 인코딩 오염 — BOM 제거 실패(파일 잠김) ($($f.Name))")
+                            $hasEncodingPollution = $true
                             $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'encoding'; reasons = @($enc.Reasons) })
                             $selfPacketIntact = $false
                         }
@@ -836,6 +949,7 @@ function Invoke-ImplPollutionRestore {
                         Restore-ImplFileFromPrestage -RelPath $rel -Prestage $Prestage -TaskId $TaskId -Cycle $Cycle
                         $restored.Add($rel); $quarantined.Add($rel); $kinds.Add('packet')
                         $blockingReasons.Add("자기 패킷 인코딩 오염 ($($f.Name)): $($enc.Reasons -join ', ')")
+                        $hasEncodingPollution = $true
                         $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'encoding'; reasons = @($enc.Reasons) })
                         $selfPacketIntact = $false
                     }
@@ -844,6 +958,7 @@ function Invoke-ImplPollutionRestore {
                 Restore-ImplFileFromPrestage -RelPath $rel -Prestage $Prestage -TaskId $TaskId -Cycle $Cycle
                 $restored.Add($rel); $quarantined.Add($rel); $kinds.Add('packet')
                 $blockingReasons.Add("타 패킷 변조 ($($f.Name))")
+                $hasScopePollution = $true
                 $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'modified' })
             }
         }
@@ -857,6 +972,7 @@ function Invoke-ImplPollutionRestore {
             Copy-Item -LiteralPath $bf.FullName -Destination $dest -Force
             $restored.Add($rel); $kinds.Add('packet')
             $blockingReasons.Add("패킷 삭제 복원 ($($bf.Name))")
+            $hasScopePollution = $true
             $fileDetails.Add([ordered]@{ path = $rel; kind = 'packet'; change = 'deleted-restored' })
             if ((Get-NormalizedTaskId -TaskId (($bf.BaseName -split '-')[0])) -eq $normSelf) { $selfPacketIntact = $false }
         }
@@ -936,6 +1052,7 @@ function Invoke-ImplPollutionRestore {
         }
         $kinds.Add('source')
         $blockingReasons.Add("소스 인코딩 오염 — 오염 파일만 복원(깨끗한 변경 유지): $($pollutedSources -join ', ')")
+        $hasEncodingPollution = $true
         if ($deletedSources.Count -gt 0) {
             $blockingReasons.Add("삭제 파일 복원: $($deletedSources -join ', ')")
         }
@@ -951,17 +1068,21 @@ function Invoke-ImplPollutionRestore {
     if ($null -ne $routerRowTasks) {
         $selfRowIntact = $false
         foreach ($rl in @(Get-Content -LiteralPath $routerAbs -Encoding UTF8)) {
-            $ri = Get-RouterRowInfo -Line $rl
+            $ri = Get-RouterRowInfo -Line $rl -StatusIndex $routerSnapshotStatusIndex
             if ($ri -and (Get-NormalizedTaskId -TaskId $ri.TaskId) -eq $normSelf) { $selfRowIntact = $true; break }
         }
         if (-not ($selfRowIntact -and $selfPacketIntact)) {
             $blockingReasons.Add("라우터 타 작업 행 변경(자기 행/자기 패킷 손상 동반): $($routerRowTasks -join ', ')")
             $kinds.Add('router')
+            $hasScopePollution = $true
         }
     }
 
     $result.Polluted = ($blockingReasons.Count -gt 0)
     $result.Kind = if ($kinds.Count -gt 0) { [string]$kinds[0] } else { 'none' }
+    $result.HasEncodingPollution = [bool]$hasEncodingPollution
+    $result.HasScopePollution = [bool]$hasScopePollution
+    $result.BlockingReasons = @($blockingReasons)
     $result.Restored = @($restored | Sort-Object -Unique)
     $result.Quarantined = @($quarantined | Sort-Object -Unique)
     $result.Exempted = @($exempted | Sort-Object -Unique)
@@ -1689,6 +1810,24 @@ function Dispatch-Stage {
     if ($Stage -eq 'impl' -and $config.Adapter -eq 'opencode') {
         $basePrompt = "$basePrompt $bomWriteInstruction"
     }
+    # CFG136(R4): Auto Push: false(또는 Access Readiness push 승인 지시) 패킷이면 명시 -Prompt와
+    # DefaultPrompt 양쪽 모두 최종 basePrompt 뒤에 push 금지 지시를 멱등하게 주입한다.
+    $integrationPushRestricted = $false
+    if ($Stage -eq 'integration') {
+        $pushPolicyPacket = $null
+        if (Get-Command Find-PacketByTaskId -ErrorAction SilentlyContinue) {
+            try { $pushPolicyPacket = Find-PacketByTaskId -SearchTaskId $TaskId -ProjectPath $RepoRoot } catch { $pushPolicyPacket = $null }
+        }
+        if ($pushPolicyPacket -and (Test-Path -LiteralPath $pushPolicyPacket)) {
+            if (Get-Command Get-PacketAutoPushPolicy -ErrorAction SilentlyContinue) {
+                $pushPolicy = Get-PacketAutoPushPolicy -PacketPath $pushPolicyPacket
+                $integrationPushRestricted = ($pushPolicy.AutoPush -eq $false)
+            }
+            if (Get-Command Add-PushProhibitionNotice -ErrorAction SilentlyContinue) {
+                $basePrompt = Add-PushProhibitionNotice -Prompt $basePrompt -PacketPath $pushPolicyPacket
+            }
+        }
+    }
     $qaDispatchedAt = Clear-QaArtifacts -Stage $Stage -Config $config
     if ($Stage -eq 'integration') { Clear-IntegrationVerdict -Config $config }
     Invoke-SessionHealthCheck -Stage $Stage
@@ -1709,6 +1848,12 @@ function Dispatch-Stage {
         $null = New-ImplCommitBaseline -TaskId $TaskId
     }
     $before = Get-TreeState
+    # CFG136(R5): Auto Push: false 패킷의 Integration 전 push 기준점(현재 HEAD·@{u}). 업스트림이
+    # 없어도 오류 없이 $null로 잡힌다.
+    $integrationPushBefore = $null
+    if ($Stage -eq 'integration' -and $integrationPushRestricted -and (Get-Command Get-GitPushWatchState -ErrorAction SilentlyContinue)) {
+        try { $integrationPushBefore = Get-GitPushWatchState -RepoRoot $RepoRoot } catch { $integrationPushBefore = $null }
+    }
     $logicalStartedAt = Get-Date
     $logicalHardLimit = if ($config.HardTimeoutMinutes) { $config.HardTimeoutMinutes } else { $HardTimeoutMinutes }
     $logicalAbsoluteDeadline = $logicalStartedAt.AddMinutes($logicalHardLimit * 3)
@@ -1800,13 +1945,9 @@ function Dispatch-Stage {
                         $modelIndex = $models.Count
                         break
                     }
-                    # CFG121(A-3): 재시도 안내 문구 — "BOM 유지" 대신 기존 파일의 BOM 유무 보존 규칙을 명시한다.
-                    # 복원 파일 목록은 차단성 복원(소스 분기)만 실는다 — 라우터 행 복원·BOM 정규화 파일 제외.
-                    $pollutionRetryNotice = '직전 시도가 인코딩 오염으로 복원됐다 — 기존 파일 BOM 유무 보존(.ps1만 BOM, .md/.json은 No-BOM), 파일 전체 재작성 금지, 편집은 부분 치환만 해라.'
-                    $pollutionRetryFiles = @($pollutionResult.RetryFiles | Where-Object { $_ })
-                    if ($pollutionRetryFiles.Count -gt 0) {
-                        $pollutionRetryNotice = "$pollutionRetryNotice 다음 파일만 인코딩 오염으로 되돌렸다: $($pollutionRetryFiles -join ', ') — 이 파일만 부분 치환으로 다시 고쳐라."
-                    }
+                    # CFG136(R2): 재시도 안내 문구는 실제 차단 사유(인코딩/범위 밖)별로 분기하고
+                    # 사유 원문(BlockingReasons)을 함께 싣는다. 복원 파일 목록은 차단성 복원(소스 분기)만.
+                    $pollutionRetryNotice = Get-ImplPollutionRetryNotice -PollutionResult $pollutionResult
                     if ($pollutionSameModel -lt 2) {
                         # 같은 모델 최대 2회 시도 후 다음 모델로 1회 폴백(총 3회 상한은 위 pollutionTotal 검사).
                         # inner loop의 continue는 outer loop의 toolCmd 재조립을 거치지 않으므로 여기서 직접 다시 만든다.
@@ -1845,6 +1986,9 @@ function Dispatch-Stage {
             if ($outcome -eq 'approval_required') {
                 $approvalResult = Complete-StageApprovalRequired -Stage $Stage -config $config -Cycle $cycle -AttemptNumber $attemptNumber -Model $model -AttemptLog $attemptLog -LogRel $logRel -qaDispatchedAt $qaDispatchedAt -Evidence $attemptResult.ApprovalEvidence
                 if ($approvalResult -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $approvalResult['QuotaPreempted'] = $quotaPreempted }
+                if ($null -ne $integrationPushBefore) {
+                    $approvalResult['Warnings'] = @(Invoke-IntegrationPushWatch -Before $integrationPushBefore -RepoRoot $RepoRoot)
+                }
                 return $approvalResult
             }
             if ($outcome -eq 'provider_timeout') {
@@ -1914,10 +2058,34 @@ function Dispatch-Stage {
         }
     }
 
+    # CFG136(R5): Auto Push: false 패킷이면 Integration 전후 @{u}를 비교해 push 발생을 WARN·요약 경고로 남긴다.
+    $stageWarnings = @()
+    if ($Stage -eq 'integration' -and $integrationPushRestricted -and $null -ne $integrationPushBefore) {
+        if (Get-Command Invoke-IntegrationPushWatch -ErrorAction SilentlyContinue) {
+            $stageWarnings = @(Invoke-IntegrationPushWatch -Before $integrationPushBefore -RepoRoot $RepoRoot)
+        }
+    }
+
     $failure = Complete-StageFailure -Stage $Stage -Cycle $cycle -Outcome $outcome -AttemptFailures $attemptFailures -Before $before -Model $model -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
-    if ($null -ne $failure) { if ($failure -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $failure['QuotaPreempted'] = $quotaPreempted }; return $failure }
+    if ($null -ne $failure) {
+        if ($failure -is [System.Collections.IDictionary]) {
+            if ($null -ne $quotaPreempted) { $failure['QuotaPreempted'] = $quotaPreempted }
+            $failure['Warnings'] = @($stageWarnings)
+        } else {
+            $failure | Add-Member -NotePropertyName 'Warnings' -NotePropertyValue @($stageWarnings) -Force
+        }
+        return $failure
+    }
     $exitFailure = Complete-StageExitFailure -Stage $Stage -Cycle $cycle -Exit $exit -LogRel $logRel -Model $model -qaDispatchedAt $qaDispatchedAt
-    if ($null -ne $exitFailure) { if ($exitFailure -is [System.Collections.IDictionary] -and $null -ne $quotaPreempted) { $exitFailure['QuotaPreempted'] = $quotaPreempted }; return $exitFailure }
+    if ($null -ne $exitFailure) {
+        if ($exitFailure -is [System.Collections.IDictionary]) {
+            if ($null -ne $quotaPreempted) { $exitFailure['QuotaPreempted'] = $quotaPreempted }
+            $exitFailure['Warnings'] = @($stageWarnings)
+        } else {
+            $exitFailure | Add-Member -NotePropertyName 'Warnings' -NotePropertyValue @($stageWarnings) -Force
+        }
+        return $exitFailure
+    }
 
     $verifyResult = Invoke-VerifyGate -Stage $Stage
     if (-not $verifyResult.Success) {
@@ -1931,7 +2099,7 @@ function Dispatch-Stage {
         if ($verifyResult.Retried) { $failReason = "$failReason (auto-retry also failed)" }
         Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
         Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
-        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null; QuotaPreempted = $quotaPreempted }
+        return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
     }
 
     # CFG131(P2): verify를 통과했어도 Integration은 이번 attempt에서 새로 쓴 verdict='pass'가 있어야
@@ -1972,7 +2140,7 @@ function Dispatch-Stage {
             Write-Log "⛔ [integration] Integration verdict 미통과 — 완료 정리 금지 ($($gate.Reason))" ERROR
             Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
             Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
-            return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true; QuotaPreempted = $quotaPreempted }
+            return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
         }
     }
 
@@ -1996,7 +2164,7 @@ function Dispatch-Stage {
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
     Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter
-    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; QuotaPreempted = $quotaPreempted }
+    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
 }
 
 function Test-LiveStageActivity {
@@ -2691,6 +2859,72 @@ function Get-StaleQaVerdictSummary {
     return $summary
 }
 
+# CFG136(R5): Auto Push: false 패킷의 Integration 전후 push 감시.
+# 감시 범위는 $RepoRoot 현재 브랜치의 @{u}뿐이다 — 패킷이 다루는 외부/공개 저장소나 타 브랜치의
+# push는 이 PC의 현재 저장소 refs로는 보이지 않으므로 감지하지 못한다(런북·WARN에 한계 명시).
+function Get-GitPushWatchState {
+    param([string]$RepoRoot)
+    $state = @{ Head = $null; Upstream = $null }
+    if ([string]::IsNullOrWhiteSpace($RepoRoot) -or -not (Test-Path -LiteralPath $RepoRoot)) { return $state }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $headOut = @(& git -C $RepoRoot rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $headOut.Count -gt 0) {
+            $headValue = ([string]($headOut | Select-Object -First 1)).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($headValue)) { $state.Head = $headValue }
+        }
+        $global:LASTEXITCODE = 0
+        $upstreamOut = @(& git -C $RepoRoot rev-parse '@{u}' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $upstreamOut.Count -gt 0) {
+            $upstreamValue = ([string]($upstreamOut | Select-Object -First 1)).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($upstreamValue)) { $state.Upstream = $upstreamValue }
+        }
+    } catch {
+        # 업스트림이 없는 저장소·git 부재는 오류 없이 미탐지 상태로 둔다.
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return $state
+}
+
+function Test-IntegrationPushDetected {
+    # R5 판정식: afterUpstream 존재 + beforeUpstream != afterUpstream +
+    # (beforeUpstream이 $null[git push -u 신규 업스트림] 또는 afterUpstream == afterHead[push로 원격이 현재 HEAD에 도달]).
+    # 단순 git fetch로 타인 커밋이 들어온 경우(afterUpstream != afterHead)는 오탐하지 않는다.
+    param($Before, $After)
+    if ($null -eq $After) { return $false }
+    $afterUpstream = [string]$After.Upstream
+    if ([string]::IsNullOrWhiteSpace($afterUpstream)) { return $false }
+    $beforeUpstream = if ($null -eq $Before) { $null } else { [string]$Before.Upstream }
+    if ([string]::IsNullOrWhiteSpace($beforeUpstream)) { $beforeUpstream = $null }
+    if ($beforeUpstream -eq $afterUpstream) { return $false }
+    if ($null -eq $beforeUpstream) { return $true }
+    $afterHead = [string]$After.Head
+    return (-not [string]::IsNullOrWhiteSpace($afterHead) -and $afterUpstream -eq $afterHead)
+}
+
+function Get-IntegrationPushWarning {
+    param($Before, $After, [string]$RepoRoot)
+    $beforeUp = if ($null -eq $Before -or [string]::IsNullOrWhiteSpace([string]$Before.Upstream)) { '(없음)' } else { [string]$Before.Upstream }
+    $afterUp = if ($null -eq $After -or [string]::IsNullOrWhiteSpace([string]$After.Upstream)) { '(없음)' } else { [string]$After.Upstream }
+    $afterHead = if ($null -eq $After) { '(없음)' } else { [string]$After.Head }
+    return "⚠️ [integration] Auto Push: false 패킷인데 push가 감지됐다 — @{u} before=$beforeUp after=$afterUp, afterHead=$afterHead, RepoRoot=$RepoRoot (감시 범위는 이 저장소 현재 브랜치 @{u}뿐이며 외부/공개 저장소·타 브랜치 push는 감지 범위 밖이다)"
+}
+
+function Invoke-IntegrationPushWatch {
+    param($Before, [string]$RepoRoot)
+    $warnings = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Before) { return @() }
+    $after = Get-GitPushWatchState -RepoRoot $RepoRoot
+    if (Test-IntegrationPushDetected -Before $Before -After $after) {
+        $warning = Get-IntegrationPushWarning -Before $Before -After $after -RepoRoot $RepoRoot
+        Write-Log $warning WARN
+        $warnings.Add($warning)
+    }
+    return @($warnings)
+}
+
 function Invoke-DispatchChain {
     param(
         [Parameter(Mandatory=$true)][pscustomobject]$Plan
@@ -2775,6 +3009,7 @@ function Invoke-DispatchChain {
         $chainQaVerdict = @{ verdict = if ($gateTier -eq 'light') { 'skipped_light_tier' } else { $null }; fresh = $false }
         $chainIntegrationVerdict = $null
         $chainStages = @()
+        $chainStageWarnings = New-Object System.Collections.Generic.List[string]
         $effectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
         $allStages = @('impl','qa','integration')
         $effectiveIndex = [array]::IndexOf($allStages, $effectiveStage)
@@ -2883,6 +3118,18 @@ function Invoke-DispatchChain {
                 }
             }
             $result = Invoke-StageWithLock -Stage $stage -PromptOverride '' -CheckPipelineBefore ($stage -eq 'impl') -CheckPipelinePacket $checkPipelinePacket
+            # CFG136(R5): 단계 결과의 Warnings(예: Auto Push: false 위반 push 감지)를 체인 요약으로 전달한다.
+            if ($null -ne $result) {
+                $resultWarnings = @()
+                if ($result -is [System.Collections.IDictionary]) {
+                    if ($result.Contains('Warnings')) { $resultWarnings = @($result['Warnings']) }
+                } elseif ($result.PSObject.Properties['Warnings']) {
+                    $resultWarnings = @($result.Warnings)
+                }
+                foreach ($resultWarning in $resultWarnings) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$resultWarning)) { $chainStageWarnings.Add([string]$resultWarning) }
+                }
+            }
             if ($stage -eq 'integration' -and -not $DryRun) {
                 # CFG105/CFG131: 완료 정리가 패킷을 archive/로 옮겼거나 verdict 차단으로 실패한 경우에도
                 # 체인 요약(pipelineStatus.after)과 P4 경고가 같은 패킷을 찾도록 성공·실패 무관하게 재해석한다.
@@ -2923,6 +3170,7 @@ function Invoke-DispatchChain {
                 $integrationBlocked = ($stage -eq 'integration' -and $result -is [System.Collections.IDictionary] -and $result.Contains('IntegrationVerdictBlocked') -and $result['IntegrationVerdictBlocked'])
                 $chainState = if ($result.Outcome -eq 'approval_required') { 'approval_required' } elseif ($integrationBlocked) { 'blocked' } else { 'failed' }
                 $chainWarnings = if ($result.Outcome -eq 'approval_required') { @("승인 대기 — 기록: $($result.ApprovalPath)") } else { @($result.FailureReason) }
+                if ($chainStageWarnings.Count -gt 0) { $chainWarnings = @($chainWarnings) + @($chainStageWarnings) }
                 if ($stage -eq 'qa') {
                     try {
                         $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
@@ -2964,7 +3212,7 @@ function Invoke-DispatchChain {
             if ($stage -eq 'qa' -and -not $DryRun -and $result.CycleId) { Resolve-ApprovalRecords -Stage 'qa' -ResolvingCycle $result.CycleId }
             Start-Sleep -Seconds 2
         }
-        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @() -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @($chainStageWarnings) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
         Write-Log "🎉 파이프라인 완료 — impl/qa/integration 로그는 $LogDir 참조" SUCCESS
         # CFG105 Done When 2: integration 성공 종료 후 DONE 패킷이 packets/에 남았는지 관찰 경고(비차단).
         if (Get-Command Write-PostChainArchiveWarning -ErrorAction SilentlyContinue) {

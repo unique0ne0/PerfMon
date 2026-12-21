@@ -80,6 +80,75 @@ function Get-PacketPipelineStatus {
     return $result
 }
 
+# CFG136(R3): 패킷의 `## Access Readiness` 섹션에서 ⑤ Integration push 허용 정책을 판정한다.
+#  - `- Auto Push: false`(또는 true)가 명시되면 그 값이 최우선이다.
+#  - 명시 필드가 없을 때만 같은 섹션의 `Approval Required:` 줄이 비어있지 않은 "없음|none|n/a|불필요"
+#    가 아니면서 push/푸시를 포함하면 `Auto Push: false`로 간주한다(하위 호환 — CS084 형태).
+#  - 그 외에는 기본값 true(기본 자동 push).
+function Get-PacketAutoPushPolicy {
+    param([string]$PacketPath)
+    $result = [ordered]@{
+        AutoPush = $true
+        Source = 'default'
+        Explicit = $false
+        ApprovalRequiresPush = $false
+        Reason = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return [pscustomobject]$result }
+    $text = Get-Content -LiteralPath $PacketPath -Raw -Encoding UTF8
+    $sectionMatch = [regex]::Match($text, '(?ms)^##\s+Access Readiness\s*$\r?\n(.*?)(?=^##\s+|\z)')
+    if (-not $sectionMatch.Success) { return [pscustomobject]$result }
+    $sectionText = $sectionMatch.Groups[1].Value
+
+    $autoMatch = [regex]::Match($sectionText, '(?im)^-\s*Auto\s+Push\s*:\s*`?([^`\r\n]+?)`?\s*$')
+    if ($autoMatch.Success) {
+        $value = $autoMatch.Groups[1].Value.Trim().Trim('`').ToLowerInvariant()
+        if ($value -eq 'false' -or $value -eq 'true') {
+            $result.Explicit = $true
+            $result.Source = 'field'
+            $result.AutoPush = ($value -eq 'true')
+            $result.Reason = "Auto Push: $value"
+            return [pscustomobject]$result
+        }
+    }
+
+    $approvalMatch = [regex]::Match($sectionText, '(?im)^-\s*Approval\s+Required\s*:\s*(.+?)\s*$')
+    if ($approvalMatch.Success) {
+        $approvalText = $approvalMatch.Groups[1].Value.Trim().Trim('`')
+        $isNoApproval = $approvalText -match '^(?:없음|none|n/a|불필요)(?:\s|$|\(|（|:|：|,|-|—|/|\.)'
+        if (-not $isNoApproval -and $approvalText -match '(?i)push|푸시') {
+            $result.AutoPush = $false
+            $result.Source = 'approval-required'
+            $result.ApprovalRequiresPush = $true
+            $result.Reason = $approvalText
+            return [pscustomobject]$result
+        }
+    }
+
+    return [pscustomobject]$result
+}
+
+function Get-IntegrationPushProhibitionInstruction {
+    return '커밋까지만 수행하고 원격 push 금지 — 현재 저장소뿐 아니라 패킷이 다루는 외부/공개 저장소 및 sync-configs.ps1 -PushTargets도 금지, 완료 정리 (7) 원격 push 생략 후 verdict=''pass'' 기록'
+}
+
+# CFG136(R4): Auto Push: false 패킷이면 Integration 프롬프트에 push 금지 지시를 멱등하게 주입한다.
+# 호출자가 DefaultPrompt를 쓴 경우와 명시 -Prompt를 준 경우 모두 최종 basePrompt에 적용된다.
+function Add-PushProhibitionNotice {
+    param(
+        [AllowEmptyString()][string]$Prompt,
+        [string]$PacketPath
+    )
+    if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return $Prompt }
+    $policy = Get-PacketAutoPushPolicy -PacketPath $PacketPath
+    if ($policy.AutoPush -ne $false) { return $Prompt }
+    $instruction = Get-IntegrationPushProhibitionInstruction
+    if (-not [string]::IsNullOrEmpty($Prompt) -and $Prompt.IndexOf($instruction, [System.StringComparison]::Ordinal) -ge 0) { return $Prompt }
+    $notice = "[push 금지] $instruction"
+    if ([string]::IsNullOrEmpty($Prompt)) { return $notice }
+    return ($Prompt + "`n" + $notice)
+}
+
 function Get-RuntimeRoleBinding {
     param([string]$PacketPath)
     $result = [ordered]@{
