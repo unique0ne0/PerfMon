@@ -66,7 +66,7 @@
     "boundaryHour": 17,
     "hardCapPercent": 95,
     "dailyCapPercent": { "Monday": 16, "Tuesday": 32, "Wednesday": 46, "Thursday": 60, "Friday": 72, "Saturday": 84, "Sunday": 95 },
-    "underCapProfile": "claude-planning-opus",
+    "underCapProfile": "claude-planning",
     "overCapProfile": "codex-planning",
     "telemetryMaxAgeMinutes": 360,
     "probeEnabled": true,
