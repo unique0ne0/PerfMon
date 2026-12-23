@@ -276,7 +276,28 @@ function Invoke-ModelAttempt {
     # CFG-004의 무산출 안전망이 살아있다. 현재는 매 시도 새 파일이라 항상 0이지만, 계약을 이곳에서 확정한다.
     $attemptLogAbs = Resolve-RepoPath $AttemptLog
     $logStartBytes = if (Test-Path $attemptLogAbs) { (Get-Item $attemptLogAbs).Length } else { 0 }
-    if (-not (Update-CallRate -Model $Model)) {
+    # CFG138(P4/R2): 어댑터 프로세스를 띄우기 전에 렌더링된 명령 인자의 UTF-8 바이트를 잰다.
+    # 30,000바이트를 넘으면 프로세스를 띄우지 않고 argument_too_long으로 끝낸다 — Update-CallRate·
+    # Write-InstantFailureDiagnostics·Write-StageReportFromAttempt·Invoke-StageProcess를 건너뛴다.
+    $toolCmdBytes = if (Get-Command Get-Utf8ByteLength -ErrorAction SilentlyContinue) {
+        Get-Utf8ByteLength -Text $ToolCmd
+    } else {
+        [System.Text.Encoding]::UTF8.GetByteCount([string]$ToolCmd)
+    }
+    $maxToolCmdBytes = 30000
+    if ($toolCmdBytes -gt $maxToolCmdBytes) {
+        try {
+            $attemptLogParent = Split-Path -Parent $attemptLogAbs
+            if ($attemptLogParent -and -not (Test-Path -LiteralPath $attemptLogParent)) { $null = New-Item -ItemType Directory -Path $attemptLogParent -Force }
+            $tooLongText = "명령 인자 길이 초과 — 실제 ${toolCmdBytes}바이트, 상한 ${maxToolCmdBytes}바이트 — 모델 실행 생략`n"
+            [System.IO.File]::WriteAllText($attemptLogAbs, $tooLongText, (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
+        Update-LatestAttemptLog -AttemptLog $AttemptLog -LatestLog $LatestLog
+        Write-Log "⚠️ [$Stage] 명령 인자 길이 초과 — 실제 ${toolCmdBytes}바이트 > 상한 ${maxToolCmdBytes}바이트, 모델 실행 생략(폴백 없이 중단)" WARN
+        return @{ Outcome = 'argument_too_long'; ExitCode = $null; ElapsedSeconds = 0; LogStartBytes = $logStartBytes; Adapter = $Config.Adapter; AttemptStartedAt = (Get-Date) }
+    }
+    $reservation = @{}
+    if (-not (Update-CallRate -Model $Model -Reservation $reservation)) {
         return @{ Outcome = 'rate_limited'; ExitCode = $null; ElapsedSeconds = 0; LogStartBytes = $logStartBytes; Adapter = $Config.Adapter }
     }
     # CFG090 Done When 1 (i): 종결 산출물 완결 판정의 기준 시각은 이번 attempt 시작이다.
@@ -295,7 +316,7 @@ function Invoke-ModelAttempt {
     Write-StageReportFromAttempt -Stage $Stage -Config $Config -AttemptLog $AttemptLog
     # CFG092(CFG-BL-072 (a)): 어댑터가 출력 없이 즉시 종료한 경우 시도 로그에 진단 블록을 fail-open으로 기록한다.
     Write-InstantFailureDiagnostics -AttemptLog $AttemptLog -Adapter $Config.Adapter -Model $Model -ExitCode $exit -ElapsedSeconds $elapsedSeconds -StartedAt $attemptStartedAt -ToolCmd $ToolCmd -ThresholdSeconds $InstantFailureThresholdSeconds
-    return @{ Outcome = $outcome; ExitCode = $exit; ElapsedSeconds = $elapsedSeconds; LogStartBytes = $logStartBytes; Adapter = $Config.Adapter; CompletedAfterArtifacts = $completedAfterArtifacts; AttemptStartedAt = $attemptStartedAt }
+    return @{ Outcome = $outcome; RateReservation = $reservation; ExitCode = $exit; ElapsedSeconds = $elapsedSeconds; LogStartBytes = $logStartBytes; Adapter = $Config.Adapter; CompletedAfterArtifacts = $completedAfterArtifacts; AttemptStartedAt = $attemptStartedAt }
 }
 
 function Classify-AttemptFailure {
@@ -315,6 +336,32 @@ function Classify-AttemptFailure {
     if ($Attempt.ExitCode -eq 0) { return $outcome }
     $logBytes = if (Test-Path $logAbs) { (Get-Item $logAbs).Length } else { 0 }
     $tail = if (Test-Path $logAbs) { (Get-Content $logAbs -Tail 40 -ErrorAction SilentlyContinue) -join "`n" } else { '' }
+    # CFG138(R3): exit 126 + tail의 Argument list too long은 모델 폴백/무산출 판정보다 먼저
+    # 결정론적 인자 길이 초과로 분류한다. 다른 exit 126은 현행 Get-SwitchableFailureClass로 보낸다.
+    if ($Attempt.ExitCode -eq 126 -and $tail -match 'Argument list too long') {
+        # 셸에서 거부된 호출만 취소한다. 다른 디스패처가 추가한 기록은 보존한다.
+        $reserved = $Attempt.RateReservation
+        if ($reserved -and $reserved.Stamp) {
+            Invoke-WithProviderHealthLock -Action {
+                $state = Read-ProviderHealth -Path $script:ProviderHealthPath
+                $key = $reserved.Key
+                $entries = [Collections.ArrayList]@($state.callRate.$key)
+                # PowerShell 7의 ConvertFrom-Json은 ISO 시각 문자열을 DateTime으로 바꾸므로 같은 형식으로 맞춰 비교한다.
+                $stampIndex = -1
+                for ($i = 0; $i -lt $entries.Count; $i++) {
+                    $entryStamp = if ($entries[$i] -is [datetime]) { $entries[$i].ToUniversalTime().ToString('o') } else { [string]$entries[$i] }
+                    if ($entryStamp -eq $reserved.Stamp) { $stampIndex = $i; break }
+                }
+                if ($stampIndex -ge 0) {
+                    $entries.RemoveAt($stampIndex)
+                    if ($entries.Count -eq 0 -and -not $reserved.HadKey) { $state.callRate.PSObject.Properties.Remove($key) }
+                    else { $state.callRate.$key = $entries.ToArray() }
+                    Write-ProviderHealth -Path $script:ProviderHealthPath -Value $state
+                }
+            }
+        }
+        return 'argument_too_long'
+    }
     $afterAttempt = Get-TreeState
     $treeChanged = $null -eq $Before -or $null -eq $afterAttempt -or
         $Before.Head -ne $afterAttempt.Head -or $Before.Dirty -ne $afterAttempt.Dirty
@@ -325,7 +372,7 @@ function Classify-AttemptFailure {
 
 function Get-FailureClass {
     param([string]$Outcome)
-    if ($Outcome -in @('quota', 'billing', 'authentication', 'pollution', 'approval_required', 'config', 'rate_limited')) {
+    if ($Outcome -in @('quota', 'billing', 'authentication', 'pollution', 'approval_required', 'config', 'rate_limited', 'argument_too_long')) {
         return 'deterministic'
     }
     # CFG097: 오염 복원(pollution_restored)은 결정론적 실패가 아니다 — 복원 후 재시도할 수 있어야
@@ -607,7 +654,7 @@ function Get-CallRateCount {
 }
 
 function Update-CallRate {
-    param([string]$Model)
+    param([string]$Model, [hashtable]$Reservation)
     if (-not $script:ProviderHealthPath -or $Model -notmatch '^([^/]+)/') { return $true }
     $principal = if ($script:ProfileConfig.modelCatalog -and $script:ProfileConfig.modelCatalog.$Model) { [string]$script:ProfileConfig.modelCatalog.$Model.principal } else { '' }
     # rateLimit 설정이 없는 principal은 기록하지 않는다 — 상한 검사에 쓰이지 않을 타임스탬프로
@@ -626,7 +673,13 @@ function Update-CallRate {
             Write-Log "[impl] execution skip: $Model (principal $principal rate limit: $($existing.Count)/$rateCap calls in last 60m)" INFO
             return $false
         }
-        $updated = @($existing) + @([datetime]::UtcNow.ToString('o'))
+        $stamp = [datetime]::UtcNow.ToString('o')
+        if ($null -ne $Reservation) {
+            $Reservation.Key = $key
+            $Reservation.Stamp = $stamp
+            $Reservation.HadKey = $null -ne $state.callRate.PSObject.Properties[$key]
+        }
+        $updated = @($existing) + @($stamp)
         $state.callRate | Add-Member -NotePropertyName $key -NotePropertyValue $updated -Force
         Write-ProviderHealth -Path $script:ProviderHealthPath -Value $state
         return $true

@@ -334,7 +334,7 @@ function Test-HarnessCommitArtifactPath {
 # 단위로 전개한다(--untracked-files=all). 이 함수는 string[] 반환·시그니처를 유지한다(CFG107
 # 테스트 호환). ⑤ 실사용 경로는 Get-IntegrationCommitScopeNotice가 대체한다.
 function Get-IntegrationCommitExclusions {
-    param([string]$PacketPath, [string]$RepoRoot, [string]$TaskId)
+    param([string]$PacketPath, [string]$RepoRoot, [string]$TaskId, [string]$ScopeListFilePath = '')
     $exclusions = @()
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) { return $exclusions }
     if ([string]::IsNullOrWhiteSpace($TaskId) -and $PacketPath) {
@@ -346,6 +346,7 @@ function Get-IntegrationCommitExclusions {
     if ($PacketPath -and (Test-Path -LiteralPath $PacketPath)) {
         $scopePaths = @(Get-PacketScopePaths -PacketPath $PacketPath)
     }
+    $scopeListNorm = if ([string]::IsNullOrWhiteSpace($ScopeListFilePath)) { '' } else { ConvertTo-CommitScopePath -ScopePath $ScopeListFilePath }
     $lines = @()
     # CFG119: 경로 목록은 가능하면 CFG117의 공용 창구(Invoke-GitPathList)로 받는다. 이 모듈은
     # self-contained 순수 모듈이라 헬퍼가 없을 수 있으므로(harness-contracts.ps1만 로드) 그때는
@@ -372,6 +373,7 @@ function Get-IntegrationCommitExclusions {
     foreach ($line in $lines) {
         $path = ConvertFrom-GitStatusPorcelainLine -Line $line
         if ($null -eq $path) { continue }
+        if ($scopeListNorm -and $path -eq $scopeListNorm) { continue }
         if (Test-HarnessCommitArtifactPath -NormalizedPath $path -TaskId $TaskId) { continue }
         if (Test-CommitScopePathMatch -NormalizedPath $path -ScopePaths $scopePaths) { continue }
         $exclusions += $path
@@ -392,7 +394,8 @@ function Get-IntegrationCommitScopeClassification {
         [string]$TaskId,
         [string[]]$StatusLines,
         [hashtable]$Baseline,
-        [hashtable]$CurrentHashes
+        [hashtable]$CurrentHashes,
+        [string]$ScopeListFilePath = ''
     )
     $exclusions = New-Object System.Collections.Generic.List[string]
     $drift = New-Object System.Collections.Generic.List[string]
@@ -401,10 +404,12 @@ function Get-IntegrationCommitScopeClassification {
     if ($PacketPath -and (Test-Path -LiteralPath $PacketPath)) {
         $scopePaths = @(Get-PacketScopePaths -PacketPath $PacketPath)
     }
+    $scopeListNorm = if ([string]::IsNullOrWhiteSpace($ScopeListFilePath)) { '' } else { ConvertTo-CommitScopePath -ScopePath $ScopeListFilePath }
     $baselineMissing = ($null -eq $Baseline)
     foreach ($line in @($StatusLines)) {
         $path = ConvertFrom-GitStatusPorcelainLine -Line $line
         if ($null -eq $path) { continue }
+        if ($scopeListNorm -and $path -eq $scopeListNorm) { continue }
         if (Test-HarnessCommitArtifactPath -NormalizedPath $path -TaskId $TaskId) { continue }
         if (Test-CommitScopePathMatch -NormalizedPath $path -ScopePaths $scopePaths) { continue }
         if ($baselineMissing) { $exclusions.Add($path); continue }
@@ -425,30 +430,138 @@ function Get-IntegrationCommitScopeClassification {
     }
 }
 
+# CFG138: UTF-8 바이트 길이 — 순수 헬퍼(파일·git I/O 없음). 목록 위임 기준과 어댑터 명령
+# 인자 상한 판정이 같은 계산을 공유한다.
+function Get-Utf8ByteLength {
+    param([AllowNull()][string]$Text)
+    if ($null -eq $Text -or $Text.Length -eq 0) { return 0 }
+    return [System.Text.Encoding]::UTF8.GetByteCount($Text)
+}
+
+# CFG138: 세 분류 경로 목록(E·D·O)을 각각 ', '로 이은 UTF-8 바이트 합산. 위임 기준(4,096B) 판정용.
+function Measure-IntegrationCommitScopeListBytes {
+    param([string[]]$Exclusions = @(), [string[]]$Drift = @(), [string[]]$Overlaps = @())
+    $total = 0
+    $exclusionItems = @($Exclusions | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($exclusionItems.Count -gt 0) { $total += Get-Utf8ByteLength -Text ($exclusionItems -join ', ') }
+    $driftItems = @($Drift | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($driftItems.Count -gt 0) { $total += Get-Utf8ByteLength -Text ($driftItems -join ', ') }
+    $overlapItems = @($Overlaps | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($overlapItems.Count -gt 0) { $total += Get-Utf8ByteLength -Text ($overlapItems -join ', ') }
+    return $total
+}
+
+# CFG138: 목록 앞 N건 축약 — 항목 수 상한과 UTF-8 바이트 상한을 모두 지키고 경로 단위로만 끊는다.
+function Get-IntegrationCommitScopeListPreview {
+    param([string[]]$Paths, [int]$MaxItems = 10, [int]$MaxBytes = 1024)
+    $picked = New-Object System.Collections.Generic.List[string]
+    $used = 0
+    foreach ($p in @($Paths)) {
+        if ([string]::IsNullOrEmpty($p)) { continue }
+        if ($picked.Count -ge $MaxItems) { break }
+        $sep = if ($picked.Count -gt 0) { ', ' } else { '' }
+        $addBytes = Get-Utf8ByteLength -Text ($sep + $p)
+        if ($used + $addBytes -gt $MaxBytes) { break }
+        $picked.Add($p)
+        $used += $addBytes
+    }
+    return ($picked -join ', ')
+}
+
+# CFG138: 목록 파일에 기록할 전체 목록(분류별 구획, 경로 1줄 1개). 순수 렌더링 — 파일 쓰기는 호출자.
+function Format-IntegrationCommitScopeListFile {
+    param([string]$TaskId, [string[]]$Exclusions = @(), [string[]]$Drift = @(), [string[]]$Overlaps = @())
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.AppendLine("# Integration 커밋 범위 목록 — $TaskId")
+    $null = $sb.AppendLine('')
+    $sections = @(
+        @{ Title = '선행 변경으로 이미 더티였던 Scope 밖 파일 (무관한 변경 — 커밋 금지)'; Items = @($Exclusions) },
+        @{ Title = 'Scope 이탈 변경 (② 착수 이후 파이프라인이 Scope 밖에서 바꾼 파일)'; Items = @($Drift) },
+        @{ Title = '선행 더티 + 추가 수정 겹침 (선행 변경과 파이프라인 변경이 섞임 — 자동 커밋 금지)'; Items = @($Overlaps) }
+    )
+    foreach ($sec in $sections) {
+        $items = @($sec.Items | Where-Object { -not [string]::IsNullOrEmpty($_) })
+        $null = $sb.AppendLine("## $($sec.Title) — $($items.Count)건")
+        foreach ($item in $items) { $null = $sb.AppendLine("- $item") }
+        $null = $sb.AppendLine('')
+    }
+    return $sb.ToString()
+}
+
+# CFG138: 위임 모드에서 프롬프트에 넣는 분류별 요약 — 건수, 앞 10건(분류별 1,024B 경로 단위 컷),
+# 목록 파일 경로, 필독 지시. 쓰기 실패 시에는 존재하지 않는 파일을 가리키지 않고 건수·앞 10건만 남긴다.
+function Get-IntegrationCommitScopeDelegatedSummary {
+    param([string[]]$Paths, [string]$ScopeListFilePath, [int]$MaxItems = 10, [int]$MaxBytes = 1024, [switch]$WriteFailed)
+    $items = @($Paths | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($items.Count -eq 0) { return '0건' }
+    $preview = Get-IntegrationCommitScopeListPreview -Paths $items -MaxItems $MaxItems -MaxBytes $MaxBytes
+    if ($WriteFailed) { return "$($items.Count)건 — 앞 ${MaxItems}건: $preview." }
+    return "$($items.Count)건 — 앞 ${MaxItems}건: $preview. 전체 목록 파일: $ScopeListFilePath — 커밋 전에 이 파일을 반드시 읽어라."
+}
+
+# CFG138: 레거시 폴백(목록 파일 미사용)용 제외 목록 축약 — 4,096B 초과 시 앞 10건(1,024B)과
+# 기록 실패 확인 문구만 적용한다.
+function Format-IntegrationCommitExclusionList {
+    param([string[]]$Exclusions, [int]$MaxItems = 10, [int]$MaxBytes = 1024)
+    $items = @($Exclusions | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($items.Count -eq 0) { return '없음' }
+    $joined = $items -join ', '
+    if ((Get-Utf8ByteLength -Text $joined) -le 4096) { return $joined }
+    $preview = Get-IntegrationCommitScopeListPreview -Paths $items -MaxItems $MaxItems -MaxBytes $MaxBytes
+    return "$($items.Count)건 — 앞 ${MaxItems}건: $preview. 전체 목록 기록 실패 — 목록에 없는 Scope 밖 변경은 커밋하지 말고 ``git status --porcelain --untracked-files=all``로 확인해 보고"
+}
+
 # CFG119(BL-114): ⑤ Integration 프롬프트에 주입할 커밋 범위 안내 문구를 만든다. 순수 함수다 —
 # git 호출·파일 I/O 없이 인자(StatusLines·Baseline·CurrentHashes)만으로 동작한다(호출자가 git/파일
 # 목록을 모아 넘긴다). 종전 도입부의 "그 밖의 변경 파일은 커밋하지 마" 단독 금지는 (a)/(b)/(c)
 # 규칙과 정면 충돌하므로 쓰지 않고, 이탈·겹침 목록이 있을 때만 해당 지시 문구를 덧붙인다.
+# CFG138(R5): 선택 파라미터 -ScopeListFilePath가 있고 세 분류 목록 합산이 4,096B를 넘으면 전체
+# 목록은 호출자가 기록한 파일로 위임하고 프롬프트에는 건수·앞 10건·경로·필독 지시만 넣는다.
+# 파라미터가 없으면 현행 동작(전체 목록 나열)이다.
 function Get-IntegrationCommitScopeNotice {
     param(
         [string]$PacketPath,
         [string]$TaskId,
         [string[]]$StatusLines,
         [hashtable]$Baseline,
-        [hashtable]$CurrentHashes
+        [hashtable]$CurrentHashes,
+        [string]$ScopeListFilePath = '',
+        [switch]$ScopeListWriteFailed
     )
-    $cls = Get-IntegrationCommitScopeClassification -PacketPath $PacketPath -TaskId $TaskId -StatusLines $StatusLines -Baseline $Baseline -CurrentHashes $CurrentHashes
+    $cls = Get-IntegrationCommitScopeClassification -PacketPath $PacketPath -TaskId $TaskId -StatusLines $StatusLines -Baseline $Baseline -CurrentHashes $CurrentHashes -ScopeListFilePath $ScopeListFilePath
     $notice = ' [커밋 범위] 패킷 Scope paths와 아래 정상 산출물만 커밋해.'
     $allowed = @(Get-HarnessCommitAllowedArtifacts -TaskId $TaskId)
     $notice += " 정상 산출물 허용 목록: $($allowed -join ', ')."
-    if ($cls.Exclusions.Count -gt 0) {
-        $notice += " 선행 변경으로 이미 더티였던 Scope 밖 파일(무관한 변경 — 커밋 금지): $($cls.Exclusions -join ', ')."
+    $delegate = $false
+    if (-not [string]::IsNullOrWhiteSpace($ScopeListFilePath)) {
+        $delegate = (Measure-IntegrationCommitScopeListBytes -Exclusions $cls.Exclusions -Drift $cls.Drift -Overlaps $cls.Overlaps) -gt 4096
     }
-    if ($cls.Drift.Count -gt 0) {
-        $notice += " Scope 이탈 변경(② 착수 이후 파이프라인이 Scope 밖에서 바꾼 파일): $($cls.Drift -join ', ') — 각 파일이 커밋 대상 파일이 import/참조하는 파일이면 함께 커밋하고, 참조하지 않으면 커밋하지 말고 경로를 최종 보고에 남겨. 참조 여부를 판단할 수 없으면 커밋하지 말고 중단·보고해."
-    }
-    if ($cls.Overlaps.Count -gt 0) {
-        $notice += " 선행 더티 + 추가 수정 겹침(선행 변경과 파이프라인 변경이 섞임 — 자동 커밋 금지): $($cls.Overlaps -join ', ') — 커밋하지 말고 중단·보고해."
+    if ($delegate) {
+        if ($cls.Exclusions.Count -gt 0) {
+            $notice += " 선행 변경으로 이미 더티였던 Scope 밖 파일(무관한 변경 — 커밋 금지): $(Get-IntegrationCommitScopeDelegatedSummary -Paths $cls.Exclusions -ScopeListFilePath $ScopeListFilePath -WriteFailed:$ScopeListWriteFailed)."
+        }
+        if ($cls.Drift.Count -gt 0) {
+            $notice += " Scope 이탈 변경(② 착수 이후 파이프라인이 Scope 밖에서 바꾼 파일): $(Get-IntegrationCommitScopeDelegatedSummary -Paths $cls.Drift -ScopeListFilePath $ScopeListFilePath -WriteFailed:$ScopeListWriteFailed) 각 파일이 커밋 대상 파일이 import/참조하는 파일이면 함께 커밋하고, 참조하지 않으면 커밋하지 말고 경로를 최종 보고에 남겨. 참조 여부를 판단할 수 없으면 커밋하지 말고 중단·보고해."
+        }
+        if ($cls.Overlaps.Count -gt 0) {
+            $notice += " 선행 더티 + 추가 수정 겹침(선행 변경과 파이프라인 변경이 섞임 — 자동 커밋 금지): $(Get-IntegrationCommitScopeDelegatedSummary -Paths $cls.Overlaps -ScopeListFilePath $ScopeListFilePath -WriteFailed:$ScopeListWriteFailed) 커밋하지 말고 중단·보고해."
+        }
+        if ($ScopeListWriteFailed) {
+            $notice += ' 전체 목록 기록 실패 — 목록에 없는 Scope 밖 변경은 커밋하지 말고 `git status --porcelain --untracked-files=all`로 확인해 보고.'
+        }
+    } else {
+        if ($cls.Exclusions.Count -gt 0) {
+            $notice += " 선행 변경으로 이미 더티였던 Scope 밖 파일(무관한 변경 — 커밋 금지): $($cls.Exclusions -join ', ')."
+        }
+        if ($cls.Drift.Count -gt 0) {
+            $notice += " Scope 이탈 변경(② 착수 이후 파이프라인이 Scope 밖에서 바꾼 파일): $($cls.Drift -join ', ') — 각 파일이 커밋 대상 파일이 import/참조하는 파일이면 함께 커밋하고, 참조하지 않으면 커밋하지 말고 경로를 최종 보고에 남겨. 참조 여부를 판단할 수 없으면 커밋하지 말고 중단·보고해."
+        }
+        if ($cls.Overlaps.Count -gt 0) {
+            $notice += " 선행 더티 + 추가 수정 겹침(선행 변경과 파이프라인 변경이 섞임 — 자동 커밋 금지): $($cls.Overlaps -join ', ') — 커밋하지 말고 중단·보고해."
+        }
+        if ($ScopeListWriteFailed) {
+            $notice += ' 전체 목록 기록 실패 — 목록에 없는 Scope 밖 변경은 커밋하지 말고 `git status --porcelain --untracked-files=all`로 확인해 보고.'
+        }
     }
     if ($cls.BaselineMissing) {
         $notice += ' 기준선 없음 — 이탈 여부를 판단할 수 없으니 Scope 밖 변경은 커밋 전 반드시 보고해.'

@@ -1417,6 +1417,52 @@ function Clear-IntegrationVerdict {
     }
 }
 
+# CFG138(R4): ⑤ Integration 커밋 범위 목록 파일의 경로 — $LogDir 기준이고 .gitignore 대상이다.
+function Get-IntegrationCommitScopeListPath {
+    param([string]$TaskId)
+    if ([string]::IsNullOrWhiteSpace($TaskId)) { return $null }
+    return "$LogDir/$TaskId-integration-commit-scope.md"
+}
+
+# CFG138(R4): ⑤ 착수 때 같은 작업의 이전 목록 파일을 지운다. 삭제 실패는 단계를 막지 않는다.
+function Clear-IntegrationCommitScopeList {
+    param([string]$TaskId)
+    $rel = Get-IntegrationCommitScopeListPath -TaskId $TaskId
+    if ([string]::IsNullOrWhiteSpace($rel)) { return $null }
+    $abs = Resolve-RepoPath $rel
+    if (Test-Path -LiteralPath $abs -PathType Leaf) {
+        try {
+            Remove-Item -LiteralPath $abs -Force -ErrorAction Stop
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "이전 Integration 커밋 범위 목록 삭제: $rel" INFO }
+        } catch {
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "⚠️ 이전 Integration 커밋 범위 목록 삭제 실패(무시하고 진행): $rel — $($_.Exception.Message)" WARN }
+        }
+    }
+    return $rel
+}
+
+# CFG138(P3/R5): 레거시 폴백(이전 계약 모듈)에서도 목록 상한을 적용한다 — 목록 파일은 쓰지 않고
+# 앞 10건(1,024바이트 경로 단위) 축약과 기록 실패 확인 문구만 붙인다.
+function Format-LegacyIntegrationCommitExclusionList {
+    param([string[]]$Exclusions, [int]$MaxItems = 10, [int]$MaxBytes = 1024)
+    $items = @($Exclusions | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($items.Count -eq 0) { return '없음' }
+    $joined = $items -join ', '
+    $byteLen = if (Get-Command Get-Utf8ByteLength -ErrorAction SilentlyContinue) { Get-Utf8ByteLength -Text $joined } else { [System.Text.Encoding]::UTF8.GetByteCount($joined) }
+    if ($byteLen -le 4096) { return $joined }
+    $preview = New-Object System.Collections.Generic.List[string]
+    $used = 0
+    foreach ($p in $items) {
+        if ($preview.Count -ge $MaxItems) { break }
+        $sep = if ($preview.Count -gt 0) { ', ' } else { '' }
+        $add = [System.Text.Encoding]::UTF8.GetByteCount($sep + $p)
+        if ($used + $add -gt $MaxBytes) { break }
+        $preview.Add($p)
+        $used += $add
+    }
+    return "$($items.Count)건 — 앞 ${MaxItems}건: $($preview -join ', '). 전체 목록 기록 실패 — 목록에 없는 Scope 밖 변경은 커밋하지 말고 ``git status --porcelain --untracked-files=all``로 확인해 보고"
+}
+
 function Invoke-StagePreflightGate {
     param([string]$Stage, [hashtable]$config, $Cycle, [string]$LogRel, $qaDispatchedAt)
 
@@ -1488,6 +1534,7 @@ function Resolve-OutcomeReason {
     elseif ($Outcome -eq 'authentication') { return '인증 실패' }
     elseif ($Outcome -eq 'unavailable') { return '모델·프로바이더 사용 불가' }
     elseif ($Outcome -eq 'noop') { return '무산출 조기 실패' }
+    elseif ($Outcome -eq 'argument_too_long') { return '명령 인자 길이 초과' }
     elseif ($Outcome -eq 'pollution') { return '프로토콜 오염 감지' }
     elseif ($Outcome -eq 'pollution_restored') { return '프로토콜 오염 복원 후 재시도' }
     return '알 수 없는 실행 실패'
@@ -1527,20 +1574,24 @@ function Complete-StageFailure {
         authentication = @{ Reason = '인증 실패'; KilledContext = $null; ShowLogTail = $true }
         unavailable = @{ Reason = '모델·프로바이더 사용 불가'; KilledContext = $null; ShowLogTail = $false }
         noop = @{ Reason = '무산출 조기 실패'; KilledContext = $null; ShowLogTail = $false }
+        # CFG138(R1): 인자 길이 초과는 프롬프트가 원인이라 모델 폴백 없이 즉시 중단한다.
+        argument_too_long = @{ Reason = '명령 인자 길이 초과'; KilledContext = $null; ShowLogTail = $true; NoFallback = $true }
         pollution = @{ Reason = 'impl 폴루션 감지'; KilledContext = $null; ShowLogTail = $true }
     }
     if (-not $failureOutcomes.ContainsKey($Outcome)) { return $null }
     $failure = $failureOutcomes[$Outcome]
-    $failureMessage = "$($failure.Reason) — 모델 체인 전부 소진, 중단"
+    $chainSuffix = if ($failure.ContainsKey('NoFallback') -and $failure.NoFallback) { '폴백 없이 중단' } else { '모델 체인 전부 소진, 중단' }
+    $failureMessage = "$($failure.Reason) — $chainSuffix"
     if ($Outcome -in @('quota', 'billing')) { $failureMessage += '. 프로바이더 결제 상태를 확인하세요.' }
     Write-Log "❌ [$Stage] $failureMessage$attemptSummary" ERROR
-    $failureReason = "$($failure.Reason) — 모델 체인 전부 소진$attemptSummary"
+    $failureSuffix = if ($failure.ContainsKey('NoFallback') -and $failure.NoFallback) { '폴백 없이 중단' } else { '모델 체인 전부 소진' }
+    $failureReason = "$($failure.Reason) — $failureSuffix$attemptSummary"
     if ($failure.KilledContext) {
         Write-KilledLeftover -Before $Before -Stage $Stage -Context $failure.KilledContext
     }
     if ($failure.ShowLogTail) {
         $logAbs = Resolve-RepoPath $LogRel
-        if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 | ForEach-Object { Write-Host "    $_" } }
+        if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 -Encoding UTF8 | ForEach-Object { Write-Host "    $_" } }
     }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
     Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter
@@ -1594,7 +1645,7 @@ function Resolve-QaAttemptCompletion {
 
     # Done When 3: 비정상 종료(exit≠0 또는 quota/billing 등 실패 분류). approval_required·
     # pollution·provider_timeout은 같은 세션 자동 재개·사람 확인 경로가 따로 있어 제외한다.
-    if ($Outcome -in @('ok', 'approval_required', 'pollution', 'provider_timeout')) {
+    if ($Outcome -in @('ok', 'approval_required', 'pollution', 'provider_timeout', 'argument_too_long')) {
         return @{ Accept = $false; Reason = "outcome '$Outcome' is not eligible for completion acknowledgment" }
     }
     if (-not $Attempt.ContainsKey('AttemptStartedAt') -or $null -eq $Attempt.AttemptStartedAt) {
@@ -1757,11 +1808,18 @@ function Dispatch-Stage {
     if ($Stage -eq 'qa' -and [string]::IsNullOrWhiteSpace($PromptOverride)) {
         $PromptOverride = "$($config.DefaultPrompt) 이번 QA verdict JSON의 cycle은 $($cycle.Id)로 기록해."
     }
-    # CFG107/CFG119: ⑤ Integration이 커밋 범위를 패킷 Scope paths + 하네스 정상 산출물로 한정하도록,
-    # 착수 시점의 작업 트리 변경을 (a) 제외 / (b) Scope 이탈 / (c) 겹침으로 분류해 프롬프트에 주입한다.
-    # git 호출은 호출자가 하고 순수 함수(contracts)에는 목록만 넘긴다 — harness-contracts.ps1은
-    # self-contained 모듈이라 Invoke-GitPathList 부재 환경에서도 동작해야 한다(챌린지 #3).
-    # 계산 실패는 단계를 막지 않는다 — fail-safe 문구로 대체한다.
+    # CFG107/CFG119/CFG138: ⑤ Integration이 커밋 범위를 패킷 Scope paths + 하네스 정상 산출물로
+    # 한정하도록, 착수 시점의 작업 트리 변경을 (a) 제외 / (b) Scope 이탈 / (c) 겹침으로 분류해
+    # 프롬프트에 주입한다. git 호출은 호출자가 하고 순수 함수(contracts)에는 목록만 넘긴다.
+    # CFG138(R4): ⑤ 착수 때 같은 작업의 이전 목록 파일을 지운다. 계산 실패는 단계를 막지 않는다.
+    $integrationScopeListRel = $null
+    if ($Stage -eq 'integration') {
+        if (Get-Command Clear-IntegrationCommitScopeList -ErrorAction SilentlyContinue) {
+            $integrationScopeListRel = Clear-IntegrationCommitScopeList -TaskId $TaskId
+        } else {
+            $integrationScopeListRel = "$LogDir/$TaskId-integration-commit-scope.md"
+        }
+    }
     if ($Stage -eq 'integration' -and [string]::IsNullOrWhiteSpace($PromptOverride)) {
         $commitScopeNotice = $null
         try {
@@ -1782,17 +1840,51 @@ function Dispatch-Stage {
                 if (Get-Command Get-DirtyCurrentHashes -ErrorAction SilentlyContinue) {
                     $currentHashes = Get-DirtyCurrentHashes
                 }
-                $commitScopeNotice = Get-IntegrationCommitScopeNotice -PacketPath $commitPacket -TaskId $TaskId -StatusLines $statusLines -Baseline $baseline -CurrentHashes $currentHashes
+                $scopeListRel = if ($integrationScopeListRel) { $integrationScopeListRel } else { "$LogDir/$TaskId-integration-commit-scope.md" }
+                $scopeListWriteFailed = $false
+                $canDelegate = (Get-Command Measure-IntegrationCommitScopeListBytes -ErrorAction SilentlyContinue) -and
+                    (Get-Command Format-IntegrationCommitScopeListFile -ErrorAction SilentlyContinue) -and
+                    (Get-Command Get-IntegrationCommitScopeClassification -ErrorAction SilentlyContinue)
+                if ($canDelegate) {
+                    $scopeCls = Get-IntegrationCommitScopeClassification -PacketPath $commitPacket -TaskId $TaskId -StatusLines $statusLines -Baseline $baseline -CurrentHashes $currentHashes -ScopeListFilePath $scopeListRel
+                    $scopeListBytes = Measure-IntegrationCommitScopeListBytes -Exclusions $scopeCls.Exclusions -Drift $scopeCls.Drift -Overlaps $scopeCls.Overlaps
+                    if ($scopeListBytes -gt 4096) {
+                        try {
+                            $scopeListAbs = Resolve-RepoPath $scopeListRel
+                            $scopeListParent = Split-Path -Parent $scopeListAbs
+                            if ($scopeListParent -and -not (Test-Path -LiteralPath $scopeListParent)) { $null = New-Item -ItemType Directory -Path $scopeListParent -Force }
+                            $scopeListContent = Format-IntegrationCommitScopeListFile -TaskId $TaskId -Exclusions $scopeCls.Exclusions -Drift $scopeCls.Drift -Overlaps $scopeCls.Overlaps
+                            [System.IO.File]::WriteAllText($scopeListAbs, $scopeListContent, (New-Object System.Text.UTF8Encoding($false)))
+                            Write-Log "[$Stage] Integration 커밋 범위 목록 위임 — 합산 ${scopeListBytes}바이트 > 4,096바이트, 전체 목록: $scopeListRel" INFO
+                        } catch {
+                            $scopeListWriteFailed = $true
+                            Write-Log "⚠️ [$Stage] Integration 커밋 범위 목록 파일 기록 실패 — 프롬프트에 확인 안내를 붙입니다: $($_.Exception.Message)" WARN
+                        }
+                    }
+                    $commitScopeNotice = Get-IntegrationCommitScopeNotice -PacketPath $commitPacket -TaskId $TaskId -StatusLines $statusLines -Baseline $baseline -CurrentHashes $currentHashes -ScopeListFilePath $scopeListRel -ScopeListWriteFailed:$scopeListWriteFailed
+                } else {
+                    $commitScopeNotice = Get-IntegrationCommitScopeNotice -PacketPath $commitPacket -TaskId $TaskId -StatusLines $statusLines -Baseline $baseline -CurrentHashes $currentHashes
+                }
             } else {
-                # 레거시 폴백(이전 계약 모듈): 제외 목록만 주입한다.
+                # 레거시 폴백(이전 계약 모듈): 제외 목록만 주입하고 목록 상한을 같은 기준으로 적용한다.
                 $commitScopeNotice = ' [커밋 범위] 패킷 Scope paths와 아래 정상 산출물만 커밋해.'
                 if (Get-Command Get-HarnessCommitAllowedArtifacts -ErrorAction SilentlyContinue) {
                     $allowedArtifacts = @(Get-HarnessCommitAllowedArtifacts -TaskId $TaskId)
                     $commitScopeNotice += " 정상 산출물 허용 목록: $($allowedArtifacts -join ', ')."
                 }
                 if (Get-Command Get-IntegrationCommitExclusions -ErrorAction SilentlyContinue) {
-                    $legacyExclusions = @(Get-IntegrationCommitExclusions -PacketPath $commitPacket -RepoRoot $RepoRoot -TaskId $TaskId)
-                    $legacyText = if ($legacyExclusions.Count -gt 0) { $legacyExclusions -join ', ' } else { '없음' }
+                    $exclCommand = Get-Command Get-IntegrationCommitExclusions -ErrorAction SilentlyContinue
+                    $legacyExclusions = @()
+                    if ($exclCommand -and $exclCommand.Parameters.ContainsKey('ScopeListFilePath')) {
+                        $legacyExclusions = @(Get-IntegrationCommitExclusions -PacketPath $commitPacket -RepoRoot $RepoRoot -TaskId $TaskId -ScopeListFilePath $integrationScopeListRel)
+                    } else {
+                        $legacyExclusions = @(Get-IntegrationCommitExclusions -PacketPath $commitPacket -RepoRoot $RepoRoot -TaskId $TaskId)
+                    }
+                    $legacyText = if (Get-Command Format-LegacyIntegrationCommitExclusionList -ErrorAction SilentlyContinue) {
+                        Format-LegacyIntegrationCommitExclusionList -Exclusions $legacyExclusions
+                    } elseif (Get-Command Format-IntegrationCommitExclusionList -ErrorAction SilentlyContinue) {
+                        Format-IntegrationCommitExclusionList -Exclusions $legacyExclusions
+                    } elseif ($legacyExclusions.Count -gt 0) { $legacyExclusions -join ', ' } else { '없음' }
                     $commitScopeNotice += " 이번 커밋에서 제외할 파일: $legacyText."
                 }
             }
@@ -1927,14 +2019,15 @@ function Dispatch-Stage {
             if ($null -ne $attemptResult.AttemptStartedAt) { $lastAttemptStartedAt = $attemptResult.AttemptStartedAt; $script:LastStageAttemptStartedAt = $attemptResult.AttemptStartedAt }
             $exit = $attemptResult.ExitCode
             $outcome = Classify-AttemptFailure -Attempt $attemptResult -Before $before -AttemptLog $attemptLog
-            if ($Stage -eq 'impl' -and (Get-Command Update-ProviderHealth -ErrorAction SilentlyContinue)) { Update-ProviderHealth -Model $model -Outcome $outcome -AttemptLog $attemptLog }
+            # CFG138(R1): 인자 길이 초과는 공급자 건강도·콜레이트를 갱신하지 않는다(프롬프트 원인).
+            if ($Stage -eq 'impl' -and $outcome -ne 'argument_too_long' -and (Get-Command Update-ProviderHealth -ErrorAction SilentlyContinue)) { Update-ProviderHealth -Model $model -Outcome $outcome -AttemptLog $attemptLog }
 
             # CFG097: outcome(ok·타임아웃·크래시)과 무관하게 impl 단계 전후 인코딩 오염을 검사·복원한다.
             # CFG024의 기존 Test-ProtocolPollution은 신규 패킷·타 작업 라우터 행만 실패 처리했고
             # ok일 때만 돌았다 — 여기서는 복원까지 하고 재시도한다.
             if ($Stage -eq 'impl' -and $outcome -ne 'approval_required' -and $null -ne $implPrestage) {
                 $pollutionResult = Invoke-ImplPollutionRestore -TaskId $TaskId -Cycle $cycle.Id -Attempt $attemptNumber -Prestage $implPrestage -Adapter $config.Adapter -Model $model
-                if ($pollutionResult.Polluted) {
+                if ($pollutionResult.Polluted -and $outcome -ne 'argument_too_long') {
                     $outcome = 'pollution_restored'
                     $pollutionTotal++
                     $pollutionSameModel++
@@ -1964,7 +2057,7 @@ function Dispatch-Stage {
             # CFG090 Done When 2·3: attempt 종결 인정 — hang 재시도·모델 폴백보다 먼저 판정한다.
             # 완결된 QA를 다른 모델로 다시 돌리지 않는다. 인정되면 outcome을 ok로 승격하고
             # 원래 실패 서명·종료 코드를 보존한 채 attempt 루프를 빠져나간다.
-            if ($Stage -eq 'qa' -and ($attemptResult.CompletedAfterArtifacts -or $outcome -notin @('ok', 'approval_required', 'pollution', 'provider_timeout'))) {
+            if ($Stage -eq 'qa' -and ($attemptResult.CompletedAfterArtifacts -or $outcome -notin @('ok', 'approval_required', 'pollution', 'provider_timeout', 'argument_too_long'))) {
                 $completion = Resolve-QaAttemptCompletion -Stage $Stage -Outcome $outcome -Attempt $attemptResult -AttemptLog $attemptLog
                 if ($completion.Accept) {
                     $originalFailureOutcome = $completion.OriginalOutcome
@@ -2048,8 +2141,9 @@ function Dispatch-Stage {
             $consecutiveDeterministicCount = 1
         }
 
-        # provider timeout / pollution / unknown 은 모델 폴백 없이 현재 cycle 종료
-        if ($outcome -in @('provider_timeout', 'unknown', 'pollution')) { $modelIndex = $models.Count; continue }
+        # CFG138(R1): argument_too_long은 프롬프트가 원인이므로 폴백 없이 즉시 중단한다.
+        # provider timeout / pollution / unknown / argument_too_long 은 모델 폴백 없이 현재 cycle 종료
+        if ($outcome -in @('provider_timeout', 'unknown', 'pollution', 'argument_too_long')) { $modelIndex = $models.Count; continue }
         $modelIndex++
         if ($modelIndex -lt $models.Count) {
             if (-not (Ensure-PreviousSlotCleared -Stage $Stage)) { $modelIndex = $models.Count; continue }
