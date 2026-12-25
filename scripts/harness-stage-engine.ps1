@@ -7,7 +7,9 @@ function New-DispatchScript {
     param([string]$ToolCmd, [string]$LogFile, [string]$Suffix)
     $shPath = Join-Path ([System.IO.Path]::GetTempPath()) ("dispatch-$Suffix.sh")
     $bashRoot = $RepoRoot -replace '\\','/'
-    $body = "cd `"$bashRoot`" || exit 1`n$ToolCmd </dev/null > `"$LogFile`" 2>&1`n"
+    # BH-BL-134: VSCode 세션에서 띄운 큐는 CLAUDE_CODE_ENTRYPOINT=claude-vscode를 물려받아, 헤드리스
+    # claude의 훅(자동 /00 타이머·처리 대기 목록 지시)이 대화형 세션으로 오판한다. 지우면 CLI가 sdk-cli로 채운다.
+    $body = "unset CLAUDE_CODE_ENTRYPOINT`ncd `"$bashRoot`" || exit 1`n$ToolCmd </dev/null > `"$LogFile`" 2>&1`n"
     [System.IO.File]::WriteAllText($shPath, $body, (New-Object System.Text.UTF8Encoding($false)))
     return $shPath
 }

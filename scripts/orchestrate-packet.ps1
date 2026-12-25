@@ -450,6 +450,7 @@ try {
     [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding($true)))
     $runnerText = @"
 `$env:ORCHESTRATION_DRIVER_CYCLE_ID = '$driverCycleId'
+`$env:CLAUDE_CODE_ENTRYPOINT = `$null  # BH-BL-134: New-DispatchScript와 같은 이유
 Set-Location -LiteralPath '$($repoRoot.Replace("'", "''"))'
 `$promptText = [IO.File]::ReadAllText('$($promptFile.Replace("'", "''"))', [Text.Encoding]::UTF8)
 function ConvertTo-EscapedArgument {
