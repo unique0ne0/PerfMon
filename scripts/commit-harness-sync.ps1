@@ -84,12 +84,21 @@ function Invoke-GitQuiet {
 # (2026-12-02 — 새 커밋이 없으면 push 분기에 도달하지 않아 하류가 ahead로 남던 문제).
 # 앞선 커밋이 전부 하네스 동기화 커밋일 때만 push한다 — 사용자의 미push 작업은 건드리지 않는다.
 # 반환: $null(대상 아님) | 'pushed' | 'mixed'(사용자 커밋 섞임 — 건너뜀). push 실패는 throw.
+function Test-ForeignPendingCommit {
+    # upstream보다 앞선 커밋에 하네스 동기화가 아닌 커밋(사용자의 미push 작업)이 있으면 $true.
+    # upstream이 없으면 판정할 대상이 없으므로 $false.
+    param([Parameter(Mandatory)][string]$ProjRoot)
+    $subjects = @(Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('log', '--format=%s', '@{u}..HEAD'))
+    if ($LASTEXITCODE -ne 0) { return $false }
+    return @($subjects | Where-Object { $_ -notmatch '^chore\(harness\): sync harness assets' }).Count -gt 0
+}
+
 function Push-PendingHarnessCommits {
     param([Parameter(Mandatory)][string]$ProjRoot)
     if (-not [bool](Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('remote'))) { return $null }
     $subjects = @(Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('log', '--format=%s', '@{u}..HEAD'))
     if ($LASTEXITCODE -ne 0 -or $subjects.Count -eq 0) { return $null }
-    if (@($subjects | Where-Object { $_ -notmatch '^chore\(harness\): sync harness assets' }).Count -gt 0) { return 'mixed' }
+    if (Test-ForeignPendingCommit -ProjRoot $ProjRoot) { return 'mixed' }
     Invoke-GitQuiet -ProjRoot $ProjRoot -GitArgs @('push') | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "git push 실패 (exit $LASTEXITCODE)" }
     return 'pushed'
@@ -421,6 +430,9 @@ foreach ($proj in $targets) {
     }
 
     try {
+        # git push는 브랜치 전체를 올리므로, 새 커밋을 만들기 전에 사용자의 미push 커밋이 있는지 본다
+        # (2026-12-26 — AC-II의 push 승인 대기 커밋이 하네스 배포에 섞여 올라갈 뻔한 문제).
+        $foreignPending = Test-ForeignPendingCommit -ProjRoot $proj
         $addArgs = @('add') + $commitPaths
         Invoke-GitQuiet -ProjRoot $proj -GitArgs $addArgs | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "git add 실패 (exit $LASTEXITCODE)" }
@@ -438,6 +450,9 @@ foreach ($proj in $targets) {
         if ($PushTargets -and -not $hasRemote) {
             $entry.Status = 'committed'
             $entry.Detail = "커밋 완료(원격 없음 — 푸시 생략): $($commitPaths -join ', ')"
+        } elseif ($PushTargets -and $foreignPending) {
+            $entry.Status = 'committed'
+            $entry.Detail = "커밋 완료(미push 사용자 커밋이 있어 푸시 생략 — 수동 확인): $($commitPaths -join ', ')"
         } elseif ($PushTargets) {
             Invoke-GitQuiet -ProjRoot $proj -GitArgs @('push') | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "git push 실패 (exit $LASTEXITCODE)" }
