@@ -87,6 +87,17 @@ function Get-ChainDispositionState {
         try { $result.StageState = Get-Content -LiteralPath $stageStatePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
     }
     $verdictPath = Join-Path $LogsDir "$TaskId-qa-verdict.json"
+    $qaQuotaSkip = $null
+    if (Get-Command Test-QaQuotaSkipEvidence -ErrorAction SilentlyContinue) {
+        $qaQuotaSkip = Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogsDir
+    }
+    if ($null -ne $qaQuotaSkip -and $qaQuotaSkip.Valid) {
+        # CFG139 R5: QA 생략 두 근거가 있으면 낡은 qa-verdict.json보다 우선한다.
+        $result.QaVerdictPresent = $false
+        $result.QaVerdict = @{ verdict = 'skipped_quota'; reason = 'QA 생략 — 쿼터 소진' }
+        $result.QaVerdictValue = 'skipped_quota'
+        $result.QaVerdictValid = $true
+    } else {
     $result.QaVerdictPresent = Test-Path -LiteralPath $verdictPath
     if ($result.QaVerdictPresent) {
         try {
@@ -112,6 +123,7 @@ function Get-ChainDispositionState {
             # 파일은 있는데 파싱·검증할 수 없으면 성공으로 넘기지 않는다(fail-closed).
             $result.QaVerdictReadError = $_.Exception.Message
         }
+    }
     }
     $escalationPath = Join-Path $LogsDir "$TaskId-orchestration-escalation.json"
     if (Test-Path -LiteralPath $escalationPath) {
@@ -503,6 +515,15 @@ exit `$proc.ExitCode
 
     $attempts += @{ mode = "$orchAdapter-coordinator"; exitCode = $process.ExitCode }
     $summaryCheck = Test-CompletedChainSummary -Path $summaryPath
+    $pendingState = $null
+    if (Test-Path -LiteralPath $summaryPath) {
+        try { $pendingState = [string](Get-Content -LiteralPath $summaryPath -Raw -Encoding UTF8 | ConvertFrom-Json).state } catch { $pendingState = $null }
+    }
+    if ($pendingState -eq 'final_pending') {
+        # CFG139 P6/R4: 최종 대기는 재시도 대상이 아니며 에스컬레이션 파일을 만들지 않는다.
+        Write-Host "FinalPending: $summaryPath"
+        exit 1
+    }
 
     if ($process.ExitCode -eq 0 -and $summaryCheck.Valid) {
         Write-Host "Completed: $summaryPath"

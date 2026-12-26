@@ -19,6 +19,15 @@ function Get-SwitchableFailureClass {
         if ($Tail -match [regex]::Escape($p)) { return 'billing' }
     }
 
+    $quotaPatterns = @(
+        'HTTP 429',
+        'Too Many Requests',
+        'rate limit exceeded'
+    )
+    foreach ($p in $quotaPatterns) {
+        if ($Tail -match [regex]::Escape($p)) { return 'quota' }
+    }
+
     $unavailablePatterns = @(
         'only available hosted in China',
         'requires explicit opt in',
@@ -31,13 +40,7 @@ function Get-SwitchableFailureClass {
         # 쿨다운이 남지 않고 매 디스패치가 죽은 go 슬롯을 재시도하다 조용히 big-pickle로 내려간다.
         'API key has expired',
         '401 Unauthorized',
-        '403 Forbidden',
-        # 맨 '429'는 쓰지 않는다 — 부분 문자열 매칭이라 스택트레이스 줄번호('line 429')·소요시간
-        # ('429ms')·바이트수·커밋해시에 걸려 진짜 구현 실패를 모델 전환 사유로 오판했다
-        # (2026-08-10 CFG-004 ⑤ 실측). 레이트리밋은 아래 문구형 두 개로 잡는다.
-        'HTTP 429',
-        'Too Many Requests',
-        'rate limit exceeded'
+        '403 Forbidden'
     )
     foreach ($p in $unavailablePatterns) {
         if ($Tail -match [regex]::Escape($p)) { return 'unavailable' }
@@ -406,6 +409,14 @@ function Resolve-ForceFreeModelChain {
         $ProfileConfig.modelCatalog.$_ -and [string]$ProfileConfig.modelCatalog.$_.cost -eq 'free'
     })
     $sourceLabel = if ($ForceFreeModel) { '-ForceFreeModel' } else { 'preferCost: free' }
+    if ($freeModels.Count -eq 0 -and $ProfileConfig -and $ProfileConfig.PSObject.Properties['routes'] -and $null -ne $ProfileConfig.routes) {
+        $freeRoute = $null
+        if ($ProfileConfig.routes.PSObject.Properties['free-implementation']) { $freeRoute = @($ProfileConfig.routes.'free-implementation') }
+        if ($freeRoute.Count -gt 0) {
+            Write-Log ("[impl] {0}: 유료 슬롯 건너뛰고 무료 라우트로 직행 ({1})" -f $sourceLabel, ($freeRoute -join ' → ')) INFO
+            return @($freeRoute)
+        }
+    }
     if ($freeModels.Count -eq 0) {
         Write-Log ("⛔ {0} 지정됐지만 modelCatalog에 cost=free 슬롯이 없음 — 원래 체인 유지" -f $sourceLabel) ERROR
         return @($ModelFallback)
@@ -420,6 +431,12 @@ function Read-ProviderHealth {
     try {
         $state = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($state.schemaVersion -ne 1 -or $null -eq $state.providers) { throw 'invalid schema' }
+        # PS7은 ISO 문자열을 DateTime으로 역직렬화한다. 문자열 캐스팅으로 UTC 정보가 유실되지 않도록 한다.
+        foreach ($property in $state.providers.PSObject.Properties) {
+            if ($property.Value.nextProbeAt -is [datetime]) {
+                $property.Value.nextProbeAt = $property.Value.nextProbeAt.ToUniversalTime().ToString('o')
+            }
+        }
         # callRate는 구 상태 파일(rate-limit 도입 이전)에는 없을 수 있다 — 없으면 빈 객체로 채워
         # 하위호환을 유지한다(opencode 시간당 호출 상한).
         if ($null -eq $state.callRate) { $state | Add-Member -NotePropertyName callRate -NotePropertyValue ([pscustomobject]@{}) -Force }
@@ -457,19 +474,29 @@ function Update-ProviderHealth {
         $provider = $Matches[1]
         $state = Read-ProviderHealth -Path $script:ProviderHealthPath
         if ($null -eq $state.providers) { $state | Add-Member -NotePropertyName providers -NotePropertyValue ([pscustomobject]@{}) -Force }
+        $principal = if ($script:ProfileConfig.modelCatalog -and $script:ProfileConfig.modelCatalog.$Model) { [string]$script:ProfileConfig.modelCatalog.$Model.principal } else { '' }
         if ($Outcome -eq 'ok') {
             $modelKey = "model:$Model"
             $state.providers.psobject.Properties.Remove($modelKey)
-            $principal = if ($script:ProfileConfig.modelCatalog -and $script:ProfileConfig.modelCatalog.$Model) { [string]$script:ProfileConfig.modelCatalog.$Model.principal } else { '' }
             if ($principal) {
                 $principalKey = "principal:$principal"
-                $principalModels = @($state.providers.psobject.Properties | Where-Object { $_.Name -like "model:*" -and [string]$_.Value.principal -eq $principal })
+                $nowUtcForOk = [datetime]::UtcNow
+                $principalModels = @($state.providers.psobject.Properties | Where-Object {
+                    if ($_.Name -notlike 'model:*') { return $false }
+                    $e = $state.providers.($_.Name)
+                    if ([string]$e.principal -ne $principal) { return $false }
+                    if ([string]$e.reason -notin @('quota', 'billing')) { return $false }
+                    if (-not $e.nextProbeAt) { return $false }
+                    $probe = [datetime]::MinValue
+                    if (-not [datetime]::TryParse([string]$e.nextProbeAt, [ref]$probe)) { return $false }
+                    return ($probe.ToUniversalTime() -gt $nowUtcForOk)
+                })
                 if ($principalModels.Count -eq 0) {
                     $existingP = $state.providers.$principalKey
                     $isManualUnexpired = $false
                     if ($existingP -and [string]$existingP.source -eq 'operator' -and $existingP.nextProbeAt) {
                         [datetime]$exp = [datetime]::MinValue
-                        if ([datetime]::TryParse([string]$existingP.nextProbeAt, [ref]$exp) -and $exp.ToUniversalTime() -gt [datetime]::UtcNow) {
+                        if ([datetime]::TryParse([string]$existingP.nextProbeAt, [ref]$exp) -and $exp.ToUniversalTime() -gt $nowUtcForOk) {
                             $isManualUnexpired = $true
                         }
                     }
@@ -494,12 +521,21 @@ function Update-ProviderHealth {
                 if ($retry.Success) { $nextProbe = [datetime]::UtcNow.AddSeconds([int]$retry.Groups[1].Value) }
             }
         }
-        $entry = [pscustomobject]@{ reason = $Outcome; consecutiveFailures = $count; observedAt = [datetime]::UtcNow.ToString('o'); nextProbeAt = $nextProbe.ToString('o') }
+        $entry = [pscustomobject]@{ reason = $Outcome; consecutiveFailures = $count; observedAt = [datetime]::UtcNow.ToString('o'); nextProbeAt = $nextProbe.ToString('o'); principal = $principal }
         $state.providers | Add-Member -NotePropertyName $modelKey -NotePropertyValue $entry -Force
-        $principal = if ($script:ProfileConfig.modelCatalog -and $script:ProfileConfig.modelCatalog.$Model) { [string]$script:ProfileConfig.modelCatalog.$Model.principal } else { '' }
-        if ($principal) {
+        if ($principal -and $Outcome -in @('quota', 'billing')) {
             $principalKey = "principal:$principal"
-            $principalModels = @($state.providers.psobject.Properties | Where-Object { $_.Name -like "model:*" -and [string]($state.providers.($_.Name)).reason -in @('quota', 'billing', 'unavailable') })
+            $nowUtcForAgg = [datetime]::UtcNow
+            $principalModels = @($state.providers.psobject.Properties | Where-Object {
+                if ($_.Name -notlike 'model:*') { return $false }
+                $e = $state.providers.($_.Name)
+                if ([string]$e.principal -ne $principal) { return $false }
+                if ([string]$e.reason -notin @('quota', 'billing')) { return $false }
+                if (-not $e.nextProbeAt) { return $false }
+                $probe = [datetime]::MinValue
+                if (-not [datetime]::TryParse([string]$e.nextProbeAt, [ref]$probe)) { return $false }
+                return ($probe.ToUniversalTime() -gt $nowUtcForAgg)
+            })
             if ($principalModels.Count -ge 2) {
                 $longestHours = $hours
                 foreach ($pm in $principalModels) {
@@ -507,7 +543,7 @@ function Update-ProviderHealth {
                     if ($pmEntry.nextProbeAt) {
                         try {
                             $pmProbe = ([datetime]$pmEntry.nextProbeAt).ToUniversalTime()
-                            $diff = ($pmProbe - [datetime]::UtcNow).TotalHours
+                            $diff = ($pmProbe - $nowUtcForAgg).TotalHours
                             if ($diff -gt $longestHours) { $longestHours = [math]::Ceiling($diff) }
                         } catch { }
                     }
@@ -519,7 +555,7 @@ function Update-ProviderHealth {
                 if ($existingPrincipal -and [string]$existingPrincipal.source -eq 'operator' -and $existingPrincipal.nextProbeAt) {
                     [datetime]$operatorExpiry = [datetime]::MinValue
                     if ([datetime]::TryParse([string]$existingPrincipal.nextProbeAt, [ref]$operatorExpiry) -and
-                        $operatorExpiry.ToUniversalTime() -gt [datetime]::UtcNow) {
+                        $operatorExpiry.ToUniversalTime() -gt $nowUtcForAgg) {
                         $preserveOperatorCooldown = $true
                     }
                 }

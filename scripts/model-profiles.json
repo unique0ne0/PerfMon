@@ -12,7 +12,7 @@
     "openai/gpt-6.1-terra":            { "family": "codex",    "principal": "codex",         "cost": "paid", "adapter": "codex",       "invokeModel": "gpt-6.1-terra" }
   },
   "roles": {
-    "planning": "codex-planning",
+    "planning": "claude-planning",
     "orchestration": "gemini-driver"
   },
   "profiles": {
@@ -48,8 +48,9 @@
     "gemini-integration-hydrogen": { "adapter": "antigravity", "family": "gemini", "model": "gemini-4-hydrogen-medium", "fallbackProfiles": [] }
   },
   "routes": {
-    "claude-planned":      ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash", "opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free", "opencode/big-pickle"],
-    "independent-planned": ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash", "opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free", "opencode/big-pickle"],
+    "claude-planned":      ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash"],
+    "independent-planned": ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash"],
+    "free-implementation": ["opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free", "opencode/big-pickle"],
     "gemini-planned":      ["opencode/big-pickle"],
     "gemini-implementation": ["google/gemini-4-helium", "google/gemini-4-hydrogen"],
     "codex-implementation":  ["openai/gpt-6.1-terra"]
@@ -67,7 +68,7 @@
     "hardCapPercent": 95,
     "dailyCapPercent": { "Monday": 16, "Tuesday": 32, "Wednesday": 46, "Thursday": 60, "Friday": 72, "Saturday": 84, "Sunday": 95 },
     "underCapProfile": "claude-planning",
-    "overCapProfile": "codex-planning",
+    "overCapProfile": "claude-planning",
     "telemetryMaxAgeMinutes": 360,
     "probeEnabled": true,
     "probeMaxAgeMinutes": 10,

@@ -564,6 +564,26 @@ if (Test-Path -LiteralPath $queueLockPath) {
     }
 }
 
+# ── CFG139 P6: 최종 대기(final_pending) 표시가 있으면 다른 작업의 큐 시작을 거부 ──
+$queueLogDirForPending = Get-QueueLogDir
+if (Test-Path -LiteralPath $queueLogDirForPending) {
+    foreach ($pendingFile in @(Get-ChildItem -LiteralPath $queueLogDirForPending -Filter '*-final-pending.json' -File -ErrorAction SilentlyContinue)) {
+        $pendingTask = $pendingFile.Name.Substring(0, $pendingFile.Name.Length - '-final-pending.json'.Length)
+        $briefs = Split-Path -Parent $queueLogDirForPending
+        if ($pendingTask -match '^[a-zA-Z0-9_-]+$' -and
+            (Test-Path -Path (Join-Path $briefs "archive\$pendingTask-*.md") -PathType Leaf) -and
+            -not (Test-Path -Path (Join-Path $briefs "packets\$pendingTask-*.md") -PathType Leaf)) {
+            if (-not $DryRun) { Remove-Item -LiteralPath $pendingFile.FullName -Force -ErrorAction Stop }
+            continue
+        }
+        $pendingNorm = $pendingTask -replace '[-_\s]', ''
+        $otherQueued = @($normIds | Where-Object { ($_ -replace '[-_\s]', '') -ne $pendingNorm })
+        if ($otherQueued.Count -gt 0 -or (@($normIds | ForEach-Object { $_ -replace '[-_\s]', '' }) -notcontains $pendingNorm)) {
+            $failures.Add("작업 $pendingTask 이 최종 대기(final_pending) 상태입니다 — 같은 저장소에서 다른 작업의 큐 시작을 거부합니다(표시 파일: $($pendingFile.FullName))")
+        }
+    }
+}
+
 if ($failures.Count -gt 0) {
     Print-QueueFailures -Failures $failures
     exit 1

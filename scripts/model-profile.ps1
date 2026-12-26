@@ -60,10 +60,16 @@ function Test-ProfileGraph {
             $null -ne $cat -and ($null -eq $cat.adapter -or [string]::IsNullOrWhiteSpace([string]$cat.adapter) -or [string]$cat.adapter -eq 'opencode')
         })
         if ($opencodeSlots.Count -ge 2) {
-            $lastModel = $models[-1]
-            $lastCatalog = $Config.modelCatalog.$lastModel
-            if ($null -eq $lastCatalog -or [string]$lastCatalog.cost -ne 'free') {
-                throw "Route $($route.Name) with 2 or more opencode slots must end with a free model."
+            $hasFreeSlot = @($models | Where-Object {
+                $slotCat = $Config.modelCatalog.$_
+                $null -ne $slotCat -and [string]$slotCat.cost -eq 'free'
+            }).Count -gt 0
+            if ($hasFreeSlot) {
+                $lastModel = $models[-1]
+                $lastCatalog = $Config.modelCatalog.$lastModel
+                if ($null -eq $lastCatalog -or [string]$lastCatalog.cost -ne 'free') {
+                    throw "Route $($route.Name) with 2 or more opencode slots must end with a free model."
+                }
             }
         }
         $unique = @($models | Sort-Object -Unique)
@@ -313,10 +319,18 @@ function Read-QuotaTelemetry {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $null }
     try { $telemetry = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
     if ($null -eq $telemetry) { return $null }
+    $weeklyResetValue = $null
+    $fiveHourResetValue = $null
+    if ($telemetry.PSObject.Properties['sevenDayResetsAt']) { $weeklyResetValue = $telemetry.sevenDayResetsAt }
+    elseif ($telemetry.PSObject.Properties['WeeklyResetsAt']) { $weeklyResetValue = $telemetry.WeeklyResetsAt }
+    if ($telemetry.PSObject.Properties['fiveHourResetsAt']) { $fiveHourResetValue = $telemetry.fiveHourResetsAt }
+    elseif ($telemetry.PSObject.Properties['FiveHourResetsAt']) { $fiveHourResetValue = $telemetry.FiveHourResetsAt }
     return [pscustomobject]@{
         SevenDayPercent = $telemetry.sevenDayUsedPercentage
         FiveHourPercent = $telemetry.fiveHourUsedPercentage
         ObservedAt      = $telemetry.observedAt
+        WeeklyResetsAt  = $weeklyResetValue
+        FiveHourResetsAt = $fiveHourResetValue
     }
 }
 
@@ -355,15 +369,22 @@ function ConvertFrom-ClaudeQuotaHeaders {
     if ($null -eq $sevenDayRaw) { return $null }
     $fiveHourRaw = Get-ClaudeQuotaHeaderValue -Headers $Headers -Name 'anthropic-ratelimit-unified-5h-utilization'
     $resetRaw = Get-ClaudeQuotaHeaderValue -Headers $Headers -Name 'anthropic-ratelimit-unified-7d-reset'
+    $fiveHourResetRaw = Get-ClaudeQuotaHeaderValue -Headers $Headers -Name 'anthropic-ratelimit-unified-5h-reset'
     $sevenDayReset = $null
     if ($null -ne $resetRaw) {
         $epochSeconds = 0L
         if ([long]::TryParse($resetRaw, [ref]$epochSeconds)) { $sevenDayReset = $epochSeconds }
     }
+    $fiveHourReset = $null
+    if ($null -ne $fiveHourResetRaw) {
+        $fiveHourEpoch = 0L
+        if ([long]::TryParse($fiveHourResetRaw, [ref]$fiveHourEpoch)) { $fiveHourReset = $fiveHourEpoch }
+    }
     return [pscustomobject]@{
         SevenDayPercent = ConvertTo-ClaudeQuotaUtilizationPercent -Value $sevenDayRaw
         FiveHourPercent = ConvertTo-ClaudeQuotaUtilizationPercent -Value $fiveHourRaw
         SevenDayReset   = $sevenDayReset
+        FiveHourReset   = $fiveHourReset
     }
 }
 
@@ -496,6 +517,8 @@ function Update-ClaudeQuotaTelemetry {
         $telemetry = [ordered]@{
             sevenDayUsedPercentage = $parsed.SevenDayPercent
             fiveHourUsedPercentage = $parsed.FiveHourPercent
+            sevenDayResetsAt       = $parsed.SevenDayReset
+            fiveHourResetsAt       = $parsed.FiveHourReset
             observedAt             = $Now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
         }
         $parent = Split-Path -Parent $Path
@@ -1017,7 +1040,8 @@ function Get-ProviderQuotaState {
         $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt','SecondaryResetsAt','secondaryResetsAt')
         $fiveHourResetNames = @('FiveHourResetsAt','fiveHourResetsAt','PrimaryResetsAt','primaryResetsAt')
     } elseif ($Principal -eq 'claude') {
-        $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt','SevenDayReset')
+        $weeklyResetNames = @('WeeklyResetsAt','weeklyResetsAt','SevenDayReset','SevenDayResetsAt','sevenDayResetsAt')
+        $fiveHourResetNames = @('FiveHourResetsAt','fiveHourResetsAt','FiveHourReset','fiveHourReset')
     }
     $weeklyResetTime = ConvertTo-QuotaResetTime -Value (Get-QuotaRawPropertyValue -Object $Telemetry -Names $weeklyResetNames)
     $fiveHourResetTime = ConvertTo-QuotaResetTime -Value (Get-QuotaRawPropertyValue -Object $Telemetry -Names $fiveHourResetNames)
@@ -1222,7 +1246,8 @@ function Resolve-PipelineRouting {
         [string]$QaAdapter,
         [string]$IntegrationProfile,
         [string]$IntegrationAdapter,
-        [string]$ImplementationRoute
+        [string]$ImplementationRoute,
+        [switch]$AllowReassignment
     )
     $planner = $Config.profiles.$PlanningProfile
     if ($null -eq $planner) { throw "Unknown actual planning profile: $PlanningProfile" }
@@ -1252,10 +1277,12 @@ function Resolve-PipelineRouting {
         throw "Actual Integration adapter does not match profile: $integrationProfileName"
     }
 
-    foreach ($m in @($Config.routes.$routeName)) {
-        $mFamily = if ($Config.modelCatalog.$m) { [string]$Config.modelCatalog.$m.family } else { '' }
-        if ($mFamily -ne '' -and $mFamily -ne 'unknown' -and $mFamily -eq $qa.Family) {
-            throw "Implementation model $m (family=$mFamily) shares family with QA profile $($qa.Name) (family=$($qa.Family)) — must violation"
+    if (-not $AllowReassignment) {
+        foreach ($m in @($Config.routes.$routeName)) {
+            $mFamily = if ($Config.modelCatalog.$m) { [string]$Config.modelCatalog.$m.family } else { '' }
+            if ($mFamily -ne '' -and $mFamily -ne 'unknown' -and $mFamily -eq $qa.Family) {
+                throw "Implementation model $m (family=$mFamily) shares family with QA profile $($qa.Name) (family=$($qa.Family)) — must violation"
+            }
         }
     }
     if ($qa.Family -eq $planner.family) {

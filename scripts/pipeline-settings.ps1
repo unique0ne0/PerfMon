@@ -4,19 +4,30 @@ param(
     [string]$ClaudeQuotaPath,
     [string]$AgyQuotaPath,
     [string]$CodexSessionsRoot,
+    [string]$ProviderHealthPath,
     [switch]$NoProbe
 )
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = $utf8NoBom; $OutputEncoding = $utf8NoBom
 . (Join-Path $PSScriptRoot 'model-profile.ps1')
+$healthModule = Join-Path $PSScriptRoot 'harness-model-chain.ps1'
+if (Test-Path -LiteralPath $healthModule) { . $healthModule }
+$teamPlanModule = Join-Path $PSScriptRoot 'harness-team-plan.ps1'
+if (-not (Test-Path -LiteralPath $teamPlanModule)) { $teamPlanModule = Join-Path $ProjectRoot 'global\harness\harness-team-plan.ps1' }
+if (Test-Path -LiteralPath $teamPlanModule) { . $teamPlanModule }
 
 if ([string]::IsNullOrWhiteSpace($ClaudeQuotaPath)) { $ClaudeQuotaPath = Get-QuotaTelemetryPath }
 if ([string]::IsNullOrWhiteSpace($AgyQuotaPath)) { $AgyQuotaPath = Get-AgyQuotaTelemetryPath }
 if ([string]::IsNullOrWhiteSpace($CodexSessionsRoot)) { $CodexSessionsRoot = Get-CodexQuotaSessionsRoot }
+if ([string]::IsNullOrWhiteSpace($ProviderHealthPath)) {
+    $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
+    $ProviderHealthPath = Join-Path $stateRoot 'provider-health.json'
+}
 
 $central = Join-Path $ProjectRoot 'scripts/model-profiles.json'
 if (-not (Test-Path -LiteralPath $central)) { $central = Join-Path $PSScriptRoot 'model-profiles.json' }
-$local = Join-Path $ProjectRoot 'scripts/model-profiles.local.json'
+# CFG139 P8: 로컬 설정은 디스패처와 같은 저장소 루트 파일을 읽는다(scripts/ 아래가 아니다).
+$local = Join-Path $ProjectRoot 'model-profiles.local.json'
 $overrides = @()
 try {
     $config = Read-ModelProfileConfig -CentralPath $central -LocalPath $local -LocalOverrides ([ref]$overrides) 3>$null
@@ -28,7 +39,7 @@ try {
         $null = Update-ClaudeQuotaTelemetry -Path $ClaudeQuotaPath -Policy $probePolicy -Now $now
     }
     $plan = Resolve-RoleProfile -Role planning -Config $config -LocalOverrides $overrides -QuotaTelemetryPath $ClaudeQuotaPath -Now $now
-    $r = Resolve-PipelineRouting -Config $config -PlanningProfile $plan.Name -PlanningAdapter $plan.Adapter 3>$null
+    $r = Resolve-PipelineRouting -Config $config -PlanningProfile $plan.Name -PlanningAdapter $plan.Adapter -AllowReassignment 3>$null
 } catch {
     Write-Output "파이프라인 세팅 판정 실패 — $($_.Exception.Message)"
     exit 0
@@ -66,13 +77,40 @@ function Get-QuotaAwareStageDisplay {
     return @{ Adapter = $adapter; Model = $model }
 }
 
-# 기획 챌린지 리뷰는 하네스 디스패치가 아니라 기획 세션의 agy 직접 호출이다(런북 CFG041 절).
-$reviewModel = [string]$config.profiles.'gemini-planning'.model
-$planDisplay = Get-QuotaAwareStageDisplay -StartProfile $plan.Name -FallbackAdapter $plan.Adapter -FallbackModel $plan.Model
-$reviewDisplay = Get-QuotaAwareStageDisplay -StartProfile 'gemini-planning' -FallbackAdapter 'agy' -FallbackModel $reviewModel -KeepAdapter
-$qaDisplay = Get-QuotaAwareStageDisplay -StartProfile $r.QaProfile.Name -FallbackAdapter $r.QaProfile.Adapter -FallbackModel $r.QaProfile.Model
-$integrationDisplay = Get-QuotaAwareStageDisplay -StartProfile $r.IntegrationProfile.Name -FallbackAdapter $r.IntegrationProfile.Adapter -FallbackModel $r.IntegrationProfile.Model
-$impl = [string](@($r.ImplementationModels)[0])
+function Get-TeamPlanStageDisplay {
+    param([string]$Team, [string]$Role)
+    if ([string]::IsNullOrWhiteSpace($Team)) { return $null }
+    if ($Role -eq 'impl') {
+        $routeName = Resolve-TeamPlanImplementationRoute -Team $Team -Config $config
+        if ($Team -eq 'opencode' -and $config.roles -and $config.roles.PSObject.Properties['impl']) {
+            $configuredRoute = [string]$config.roles.impl
+            if ($configuredRoute -in @('independent-planned', 'claude-planned')) { $routeName = $configuredRoute }
+        }
+        $models = @()
+        if ($null -ne $config.routes.$routeName) { $models = @($config.routes.$routeName) }
+        if ($teamPlan -and $teamPlan.ClaudeProxied) {
+            $filtered = @()
+            foreach ($m in $models) {
+                $fam = ''
+                if ($config.modelCatalog -and $config.modelCatalog.$m) { $fam = [string]$config.modelCatalog.$m.family }
+                if ($fam -eq 'glm') { continue }
+                $filtered += $m
+            }
+            if ($filtered.Count -gt 0) { $models = @($filtered) }
+        }
+        if ($models.Count -gt 0) { return [string]$models[0] }
+        return $Team
+    }
+    $profileRole = if ($Role -eq 'qa') { 'qa' } elseif ($Role -eq 'integration') { 'integration' } else { 'planning' }
+    $profileName = Resolve-TeamPlanProfileName -Team $Team -Role $profileRole
+    $preferredProfile = if ($Role -eq 'planning') { [string]$plan.Name } elseif ($Role -in @('qa', 'integration')) { Get-TeamPlanExplicitProfile -Role $Role -Config $config } else { '' }
+    if ((Get-TeamPlanProfileTeam $preferredProfile) -eq $Team) { $profileName = $preferredProfile }
+    if ([string]::IsNullOrWhiteSpace($profileName) -or -not $config.profiles.$profileName) { return $Team }
+    $disp = Get-QuotaAwareStageDisplay -StartProfile $profileName -FallbackAdapter ([string]$config.profiles.$profileName.adapter) -FallbackModel ([string]$config.profiles.$profileName.model)
+    $displayAdapter = [string]$disp.Adapter
+    if ($Role -eq 'planning_review' -and $displayAdapter -eq 'antigravity') { $displayAdapter = 'agy' }
+    return "$displayAdapter/$($disp.Model)"
+}
 
 # 주간 사용량·해당 요일 상한
 $policy = $config.planningQuotaPolicy
@@ -86,4 +124,49 @@ if ($policy -and $policy.enabled -eq $true) {
 }
 $suffix = if ($overrides.Count) { " (로컬 오버레이: $($overrides -join ', '))" } else { '' }
 
-Write-Output ("기획($($planDisplay.Adapter)/$($planDisplay.Model))-기획리뷰($($reviewDisplay.Adapter)/$($reviewDisplay.Model))-구현/자체리뷰($impl)-QA($($qaDisplay.Adapter)/$($qaDisplay.Model))-최종($($integrationDisplay.Adapter)/$($integrationDisplay.Model)) | Claude 주간 $usage / $capText$suffix")
+$teamPlan = $null
+if (Get-Command Resolve-QuotaTeamPlan -ErrorAction SilentlyContinue) {
+    try {
+        $teamDetails = Get-TeamQuotaStateDetails -Config $config -ClaudeQuotaPath $ClaudeQuotaPath -CodexSessionsRoot $CodexSessionsRoot -AgyQuotaPath $AgyQuotaPath -ProviderHealthPath $ProviderHealthPath -Now $now
+        $teamStates = @{}
+        foreach ($tk in @('claude', 'codex', 'gemini', 'opencode-go', 'opencode-free')) {
+            if ($teamDetails.ContainsKey($tk)) { $teamStates[$tk] = [string]$teamDetails[$tk].State }
+        }
+        $defaultImplTeam = Get-DefaultImplTeamFromRoute -Config $config
+        $preferredTeams = @{ planning = (Get-TeamPlanProfileTeam ([string]$plan.Name)) }
+        foreach ($role in @('qa', 'integration')) { $preferredTeams[$role] = Get-TeamPlanProfileTeam (Get-TeamPlanExplicitProfile -Role $role -Config $config) }
+        $teamPlan = Resolve-QuotaTeamPlan -TeamStates $teamStates -DefaultImplTeam $defaultImplTeam -PreferredTeams $preferredTeams
+    } catch { $teamPlan = $null }
+}
+
+if ($null -ne $teamPlan) {
+    $planEntry = $teamPlan.Stages.planning
+    $reviewEntry = $teamPlan.Stages.planning_review
+    $implEntry = $teamPlan.Stages.impl
+    $qaEntry = $teamPlan.Stages.qa
+    $finalEntry = $teamPlan.Stages.integration
+    $planValue = if ($planEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $planEntry.Team -Role 'planning' } elseif ($planEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $reviewValue = if ($reviewEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $reviewEntry.Team -Role 'planning_review' } elseif ($reviewEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $implValue = if ($implEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $implEntry.Team -Role 'impl' } elseif ($implEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $qaValue = if ($qaEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $qaEntry.Team -Role 'qa' } elseif ($qaEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $finalValue = if ($finalEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $finalEntry.Team -Role 'integration' } elseif ($finalEntry.Action -eq 'wait') { '대기' } elseif ($finalEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $planDisplayText = $planValue
+    $reviewDisplayText = $reviewValue
+    $urlImplText = $implValue
+    $qaDisplayText = $qaValue
+    $integrationDisplayText = $finalValue
+} else {
+    $reviewModel = [string]$config.profiles.'gemini-planning'.model
+    $planDisp = Get-QuotaAwareStageDisplay -StartProfile $plan.Name -FallbackAdapter $plan.Adapter -FallbackModel $plan.Model
+    $reviewDisp = Get-QuotaAwareStageDisplay -StartProfile 'gemini-planning' -FallbackAdapter 'agy' -FallbackModel $reviewModel -KeepAdapter
+    $qaDisp = Get-QuotaAwareStageDisplay -StartProfile $r.QaProfile.Name -FallbackAdapter $r.QaProfile.Adapter -FallbackModel $r.QaProfile.Model
+    $intDisp = Get-QuotaAwareStageDisplay -StartProfile $r.IntegrationProfile.Name -FallbackAdapter $r.IntegrationProfile.Adapter -FallbackModel $r.IntegrationProfile.Model
+    $implFirst = [string](@($r.ImplementationModels)[0])
+    $planDisplayText = "$($planDisp.Adapter)/$($planDisp.Model)"
+    $reviewDisplayText = "$($reviewDisp.Adapter)/$($reviewDisp.Model)"
+    $urlImplText = $implFirst
+    $qaDisplayText = "$($qaDisp.Adapter)/$($qaDisp.Model)"
+    $integrationDisplayText = "$($intDisp.Adapter)/$($intDisp.Model)"
+}
+
+Write-Output ("기획($planDisplayText)-기획리뷰($reviewDisplayText)-구현/자체리뷰($urlImplText)-QA($qaDisplayText)-최종($integrationDisplayText) | Claude 주간 $usage / $capText$suffix")

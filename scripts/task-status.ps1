@@ -725,7 +725,7 @@ function Format-DashboardStage {
     $exception = @{
         HANG = '무응답 의심'; APPROVAL_REQUIRED = '승인 대기'; FAILED = '실패 중단'
         STALE = '죽은 락 잔존'; STANDBY = '체인 전환'; BLOCKED = '락 대기'
-        RESUME = '재개 필요'
+        RESUME = '재개 필요'; FINAL_PENDING = '최종 대기'
     }
     if ($exception.ContainsKey($Status)) { return $exception[$Status] }
     if ($Status -eq '장기보류' -or $Stage -match '장기\s*보류') { return '-' }
@@ -1178,6 +1178,7 @@ function Get-RawTaskStates {
                 Approval = $approval
                 TaskApprovals = $taskApprovals
                 IsLeaseStageComplete = $isLeaseComplete
+                FinalPending = (Test-Path -LiteralPath (Join-Path $projectPath ('.agents\briefs\logs\' + $task.TaskId + '-final-pending.json')))
                 Dispatcher = if ($dispatchers -and $dispatchers.ContainsKey($taskNorm)) { $dispatchers[$taskNorm] } else { $null }
             }
         }
@@ -1216,6 +1217,7 @@ function Reduce-TaskState {
     $approval = $RawItem.Approval
     $taskApprovals = $RawItem.TaskApprovals
     $isLeaseStageComplete = $RawItem.IsLeaseStageComplete
+    $finalPending = $RawItem.FinalPending
     $dispatcher = $RawItem.Dispatcher
     $status = 'IDLE'
     $stage = $task.NextStage
@@ -1328,6 +1330,12 @@ function Reduce-TaskState {
         $stage = $blocked.Stage.ToUpperInvariant()
         $owner = if ($blocked.OwnerTaskId -eq '-') { '점유자 미상' } else { "작업 $($blocked.OwnerTaskId)/PID $($blocked.OwnerProcessId)" }
         $lastActivity = "$($blocked.BlockedAt) · $($blocked.Reason) · $owner"
+        $lastActivityFull = $lastActivity
+    }
+    if ($finalPending) {
+        $status = 'FINAL_PENDING'
+        if ([string]::IsNullOrWhiteSpace([string]$stage) -or [string]$stage -eq '-') { $stage = 'integration' }
+        $lastActivity = '최종 대기 — 회복된 팀이 생기면 같은 작업을 다시 실행'
         $lastActivityFull = $lastActivity
     }
     # WAITING·장기보류는 디스패치 대상이 아니라 락·마커가 없으므로 IDLE로 떨어진다.

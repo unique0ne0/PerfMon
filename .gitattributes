@@ -21,6 +21,7 @@ scripts/harness-ledger.ps1 linguist-generated=true
 scripts/harness-verdict.ps1 linguist-generated=true
 scripts/harness-stage-engine.ps1 linguist-generated=true
 scripts/harness-model-chain.ps1 linguist-generated=true
+scripts/harness-team-plan.ps1 linguist-generated=true
 scripts/harness-session-continuation.ps1 linguist-generated=true
 scripts/harness-dispatch-core.ps1 linguist-generated=true
 scripts/agy-models.txt linguist-generated=true

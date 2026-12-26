@@ -92,7 +92,9 @@ param(
     [Parameter(Mandatory=$false)][switch]$ClearProviderCooldown,
     [Parameter(Mandatory=$false)][string]$Principal,
     [Parameter(Mandatory=$false)][string]$Until,
-    [Parameter(Mandatory=$false)][string]$Reason
+    [Parameter(Mandatory=$false)][string]$Reason,
+    # CFG139: 최종 대기(final_pending) 표시를 명시적으로 해제한다.
+    [Parameter(Mandatory=$false)][switch]$ClearFinalPending
 )
 
 $ErrorActionPreference = "Stop"
@@ -147,6 +149,11 @@ if (-not (Test-Path -LiteralPath $ModelChainModule)) {
     throw "Required harness model chain module not found: $ModelChainModule"
 }
 . $ModelChainModule
+# CFG139: 새 모듈 — 옛 배포 사본(모듈 부재)에서도 로드 오류로 죽지 않게 선택적으로만 로드한다.
+$TeamPlanModule = Join-Path $PSScriptRoot 'harness-team-plan.ps1'
+if (Test-Path -LiteralPath $TeamPlanModule) {
+    . $TeamPlanModule
+}
 $SessionContinuationModule = Join-Path $PSScriptRoot 'harness-session-continuation.ps1'
 if (-not (Test-Path -LiteralPath $SessionContinuationModule)) {
     throw "Required harness session/continuation module not found: $SessionContinuationModule"
@@ -981,6 +988,7 @@ if ($MyInvocation.InvocationName -ne '.' -and ($MyInvocation.Line -notmatch '^\s
         -SealQaVerdict:$SealQaVerdict `
         -AcceptBlockedQaVerdict:$AcceptBlockedQaVerdict `
         -MarkProviderCooldown:$MarkProviderCooldown -ClearProviderCooldown:$ClearProviderCooldown `
+        -ClearFinalPending:$ClearFinalPending `
         -Principal $Principal -Until $Until `
         -StageConfig $StageConfig -RepoRoot $RepoRoot -ProfileModule $ProfileModule -ProfileConfigPath $ProfileConfigPath
 

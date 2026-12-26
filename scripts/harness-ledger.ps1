@@ -78,6 +78,25 @@ function Write-ChainRuntime {
 }
 
 
+function Get-RecordedImplTeams {
+    param($Entry)
+    if (-not $Entry) { return }
+    $teams = @($Entry.contributingTeams | Where-Object { $_ })
+    if ($teams.Count) { return $teams }
+    if ($Entry.team) { return [string]$Entry.team }
+    # CFG139 이전 런타임에는 principal 또는 adapter만 남는다.
+    foreach ($identity in @($Entry.principal, $Entry.adapter)) {
+        switch ($identity) {
+            'gemini' { return 'gemini' }
+            'antigravity' { return 'gemini' }
+            'codex' { return 'codex' }
+            'opencode-go' { return 'opencode' }
+            'opencode-free' { return 'opencode-free' }
+            'opencode' { return 'opencode' }
+        }
+    }
+}
+
 function Reset-ChainRuntime {
     $runtime = [pscustomobject]@{ schemaVersion = 1; taskId = $TaskId; stages = [pscustomobject]@{} }
     Write-ChainRuntime -Runtime $runtime
@@ -86,7 +105,7 @@ function Reset-ChainRuntime {
 
 
 function Record-ChainRuntime {
-    param([string]$Stage, [string]$Model, [string]$Status, [string]$Reason, [string]$ProfileName, [string]$Adapter)
+    param([string]$Stage, [string]$Model, [string]$Status, [string]$Reason, [string]$ProfileName, [string]$Adapter, [string]$Team, [string[]]$ContributingTeams)
     # PowerShell 변수명은 대소문자를 구분하지 않는다 — 아래 `$adapter = ''` 초기화가 파라미터
     # `$Adapter`를 그대로 덮어쓰므로, 폴백에 쓰기 전에 다른 이름으로 값을 보존한다.
     $adapterHint = [string]$Adapter
@@ -124,15 +143,27 @@ function Record-ChainRuntime {
             if (-not $principal) { $principal = [string]$profile.adapter }
         }
     }
+    $existingImplTeams = @()
+    if ($Stage -eq 'impl') {
+        $existingImplTeams = @(Get-RecordedImplTeams -Entry $runtime.stages.impl)
+    }
+    $allContributingTeams = @()
+    foreach ($t in @($existingImplTeams + @($ContributingTeams))) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$t) -and $allContributingTeams -notcontains [string]$t) { $allContributingTeams += [string]$t }
+    }
+    if ($Stage -eq 'impl' -and -not [string]::IsNullOrWhiteSpace($Team) -and $allContributingTeams -notcontains $Team) { $allContributingTeams += $Team }
+
     $entry = [pscustomobject]@{
         stage = $Stage
         model = $Model
         family = $family
         adapter = $adapter
         principal = $principal
+        team = $Team
         status = $Status
         reason = $Reason
         recordedAt = [datetime]::UtcNow.ToString('o')
+        contributingTeams = @($allContributingTeams)
     }
     $runtime.stages | Add-Member -NotePropertyName $Stage -NotePropertyValue $entry -Force
     Write-ChainRuntime -Runtime $runtime
@@ -364,7 +395,7 @@ function Reset-StageLedger {
 
 function Write-ChainSummary {
     param(
-        [ValidateSet('completed','blocked','failed','approval_required','judgment_required')][string]$State,
+        [ValidateSet('completed','blocked','failed','approval_required','judgment_required','final_pending')][string]$State,
         [object[]]$Stages,
         [string[]]$Warnings,
         [datetime]$StartedAt,
@@ -375,6 +406,8 @@ function Write-ChainSummary {
         [object]$QaVerdict,
         # CFG131: integration verdict 요약(선택). 기존 호출부는 이 인자를 넘기지 않아도 된다.
         [object]$IntegrationVerdict,
+        # CFG139: 쿼터 소진 팀 전환 내역(stage/from/to/reason).
+        [object[]]$TeamReassignments,
         # CFG121: reason(선택) — 프리플라이트 verify 실패 등 단계 시작 전 중단 사유 문자열.
         # localOverrides(추가 필드, 없으면 빈 배열) — model-profiles.local.json 오버레이 적용 내역.
         [string]$Reason,
@@ -399,6 +432,7 @@ function Write-ChainSummary {
         warnings = @($Warnings)
         localOverrides = @($LocalOverrides)
         runtimeRoleBinding = $script:RuntimeRoleBinding
+        teamReassignments = @($TeamReassignments)
         logDirectory = $LogDir
     }
     if (-not [string]::IsNullOrWhiteSpace($Reason)) { $value.reason = [string]$Reason }

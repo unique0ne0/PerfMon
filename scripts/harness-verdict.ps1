@@ -3,6 +3,83 @@
 # Caller must provide: $LogDir, $TaskId, $TaskLogPrefix
 # Also depends on main dispatcher functions: Resolve-RepoPath, Write-Log
 
+# CFG139 P5/R5: QA 생략의 두 근거(패킷 ④ 체크+`QA 생략 — 쿼터 소진`, logs/<TaskId>-qa-skip.json)를
+# 확인하는 공용 함수. 체인 ⑤·단독 ⑤·Set-CompletedStageApprovalsSuperseded·Get-ChainDispositionState가
+# qa-verdict.json보다 먼저 사용한다. 둘 중 하나만 있으면 Valid=$false(fail-closed).
+function Test-QaQuotaSkipEvidence {
+    param(
+        [string]$TaskId,
+        [string]$LogDir,
+        [string]$PacketPath
+    )
+    $result = [ordered]@{
+        Valid = $false
+        SkipFile = $false
+        FilePresent = $false
+        PacketMarker = $false
+        PacketPath = $PacketPath
+        SkipFilePath = $null
+        Reason = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($LogDir)) {
+        $result.Reason = 'missing taskId or logDir'
+        return [pscustomobject]$result
+    }
+    $resolvedPacket = $PacketPath
+    if ([string]::IsNullOrWhiteSpace($resolvedPacket)) {
+        $briefsDir = Split-Path -Parent $LogDir
+        if (-not [string]::IsNullOrWhiteSpace($briefsDir)) {
+            foreach ($sub in @('packets', 'archive')) {
+                $dir = Join-Path $briefsDir $sub
+                if (Test-Path -LiteralPath $dir) {
+                    $found = @(Get-ChildItem -LiteralPath $dir -Filter "$TaskId-*.md" -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+                    if ($found.Count -gt 0) { $resolvedPacket = $found[0].FullName; break }
+                }
+            }
+        }
+    }
+    $result.PacketPath = $resolvedPacket
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPacket) -and (Test-Path -LiteralPath $resolvedPacket)) {
+        try {
+            $text = Get-Content -LiteralPath $resolvedPacket -Raw -Encoding UTF8
+            $sectionMatch = [regex]::Match($text, '(?ms)^##\s+Pipeline Status\s*$\r?\n(.*?)(?=^##\s+|\z)')
+            if ($sectionMatch.Success) {
+                $section = $sectionMatch.Groups[1].Value
+                if ($section -match '(?m)^\s*-\s*\[[xX]\][^\r\n]*④[^\r\n]*QA\s*생략\s*—\s*쿼터\s*소진') {
+                    $result.PacketMarker = $true
+                }
+            }
+        } catch { }
+    }
+    $skipPath = Join-Path $LogDir "$TaskId-qa-skip.json"
+    $result.SkipFilePath = $skipPath
+    if (Test-Path -LiteralPath $skipPath) {
+        $result.FilePresent = $true
+        try {
+            $skipJson = Get-Content -LiteralPath $skipPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($skipJson -is [pscustomobject] -and $skipJson.schemaVersion -eq 1 -and [string]$skipJson.taskId -eq $TaskId -and $skipJson.stage -eq 'qa' -and $skipJson.verdict -eq 'skipped_quota') {
+                $result.SkipFile = $true
+            }
+        } catch { $result.SkipFile = $false }
+    }
+    $result.Valid = ($result.SkipFile -and $result.PacketMarker)
+    if (-not $result.Valid) {
+        if (-not $result.SkipFile -and -not $result.PacketMarker) { $result.Reason = 'missing both skip file and packet marker' }
+        elseif (-not $result.SkipFile) { $result.Reason = 'missing skip file' }
+        else { $result.Reason = 'missing packet marker' }
+    }
+    return [pscustomobject]$result
+}
+
+function Clear-QaQuotaSkipFailureMarker {
+    param([string]$TaskId, [string]$LogDir)
+    if ([string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($LogDir)) { return }
+    $marker = Join-Path $LogDir ".dispatch-failed-$TaskId-qa"
+    if (Test-Path -LiteralPath $marker) {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Write-SyntheticQaVerdict {
     param([string]$Stage, [object]$Result, [int]$CycleNumber)
     if ($Stage -ne 'qa') { return }
@@ -75,7 +152,10 @@ function Set-CompletedStageApprovalsSuperseded {
             if ($stageItems.Count -eq 0 -or @($stageItems | Where-Object { -not $_.Checked }).Count -gt 0) { continue }
             # QA completion has an independent durable gate. A mistakenly checked packet alone
             # must never suppress a genuine approval request.
-            if ($record.stage -eq 'qa' -and -not (Test-QaVerdict -QaDispatchedAt $null)) { continue }
+            if ($record.stage -eq 'qa' -and -not (Test-QaVerdict -QaDispatchedAt $null)) {
+                $skipEvidence = Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogDir -PacketPath ([string]$Evidence)
+                if (-not $skipEvidence.Valid) { continue }
+            }
             $record.status = 'superseded'
             $record | Add-Member -NotePropertyName supersededAt -NotePropertyValue ([datetime]::UtcNow.ToString('o')) -Force
             $record | Add-Member -NotePropertyName supersededReason -NotePropertyValue 'packet stage completed; durable pipeline state outranks the pending runtime artifact' -Force

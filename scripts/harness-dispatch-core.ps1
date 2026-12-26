@@ -1306,6 +1306,495 @@ function Get-EffectivePipelineStage {
     }
 }
 
+function Get-TeamIdFromProfileName {
+    param([string]$ProfileName)
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { return $null }
+    $n = $ProfileName.Trim()
+    if ($n -like 'claude-*') { return 'claude' }
+    if ($n -like 'codex-*') { return 'codex' }
+    if ($n -like 'gemini-*') { return 'gemini' }
+    if ($n -like 'opencode-*') { return 'opencode' }
+    return $null
+}
+
+function Get-TeamIdFromRouteName {
+    param([string]$RouteName)
+    if ([string]::IsNullOrWhiteSpace($RouteName)) { return $null }
+    switch ($RouteName) {
+        'gemini-implementation' { return 'gemini' }
+        'codex-implementation' { return 'codex' }
+        'free-implementation' { return 'opencode-free' }
+        default { return 'opencode' }
+    }
+}
+
+function Get-TeamPlanFixedAssignees {
+    param(
+        [object]$RuntimeRoleBinding,
+        [string]$PlanningProfileName,
+        [string]$QaProfileName,
+        [string]$IntegrationProfileName,
+        [string]$ImplTeam
+    )
+    $fixed = @{}
+    if ($null -eq $RuntimeRoleBinding) { return $fixed }
+    $roles = @()
+    if ($RuntimeRoleBinding.PSObject.Properties['fixedRoles'] -and $null -ne $RuntimeRoleBinding.fixedRoles) { $roles = @($RuntimeRoleBinding.fixedRoles) }
+    foreach ($role in $roles) {
+        $r = ([string]$role).Trim().ToLowerInvariant()
+        if ($r -eq 'planning') {
+            $t = Get-TeamIdFromProfileName $PlanningProfileName
+            if ($t) { $fixed.planning = $t }
+        } elseif ($r -eq 'planning_review') {
+            $fixed.planning_review = 'gemini'
+        } elseif ($r -eq 'impl') {
+            if (-not [string]::IsNullOrWhiteSpace($ImplTeam)) { $fixed.impl = $ImplTeam }
+        } elseif ($r -eq 'qa') {
+            $t = Get-TeamIdFromProfileName $QaProfileName
+            if ($t) { $fixed.qa = $t }
+        } elseif ($r -eq 'integration') {
+            $t = Get-TeamIdFromProfileName $IntegrationProfileName
+            if ($t) { $fixed.integration = $t }
+        }
+    }
+    return $fixed
+}
+
+function Get-ChainRuntimeImplTeams {
+    $teams = @()
+    if (-not (Get-Command Read-ChainRuntime -ErrorAction SilentlyContinue)) { return $teams }
+    $runtime = $null
+    try { $runtime = Read-ChainRuntime } catch { $runtime = $null }
+    if ($null -eq $runtime -or $null -eq $runtime.stages -or $null -eq $runtime.stages.impl) { return $teams }
+    return @(Get-RecordedImplTeams -Entry $runtime.stages.impl)
+}
+
+function Get-CompletedStageAssignmentsForTeamPlan {
+    param([string]$PacketPath, [string]$PlanningProfileName = $null)
+    $completed = @{}
+    if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return $completed }
+    if (-not (Get-Command Get-PacketPipelineStatus -ErrorAction SilentlyContinue)) { return $completed }
+    $status = $null
+    try { $status = Get-PacketPipelineStatus -PacketPath $PacketPath } catch { $status = $null }
+    if ($null -eq $status -or -not $status.HasPipelineStatus) { return $completed }
+    $checked = @{}
+    foreach ($item in @($status.Items)) { $checked[[int]$item.Index] = [bool]$item.Checked }
+    if ($checked.ContainsKey(1) -and $checked[1]) {
+        # CFG139 P1: 끝난 기획 단계의 실제 담당은 고정한다(팀을 알 수 없으면 'completed' 표식만 둔다).
+        $planningTeam = $null
+        if (-not [string]::IsNullOrWhiteSpace($PlanningProfileName)) { $planningTeam = Get-TeamIdFromProfileName $PlanningProfileName }
+        if (-not $planningTeam -and (Get-Command Get-RuntimeRoleBinding -ErrorAction SilentlyContinue)) {
+            try {
+                $binding = Get-RuntimeRoleBinding -PacketPath $PacketPath
+                if ($null -ne $binding -and -not [string]::IsNullOrWhiteSpace([string]$binding.PlanningProfile)) {
+                    $planningTeam = Get-TeamIdFromProfileName ([string]$binding.PlanningProfile)
+                }
+            } catch { $planningTeam = $null }
+        }
+        if ($planningTeam) { $completed.planning = @($planningTeam) } else { $completed.planning = @('completed') }
+    }
+    if (($checked.ContainsKey(2) -and $checked[2]) -or ($checked.ContainsKey(3) -and $checked[3])) {
+        $teams = @(Get-ChainRuntimeImplTeams)
+        if ($teams.Count -gt 0) { $completed.impl = @($teams) } else { $completed.impl = @('completed') }
+    }
+    if ($checked.ContainsKey(4) -and $checked[4]) { $completed.qa = @('completed') }
+    if ($checked.ContainsKey(5) -and $checked[5]) { $completed.integration = @('completed') }
+    return $completed
+}
+
+function Update-TeamQuotaTelemetryForDispatch {
+    param([object]$ProfileConfig)
+    if ($null -eq $ProfileConfig) { return }
+    try {
+        $planningPolicy = $ProfileConfig.planningQuotaPolicy
+        if ($null -ne $planningPolicy -and $planningPolicy.enabled -eq $true -and $planningPolicy.probeEnabled -eq $true) {
+            $null = Update-ClaudeQuotaTelemetry -Path (Get-QuotaTelemetryPath) -Policy $planningPolicy
+        }
+        $providerPolicy = $ProfileConfig.providerQuotaPolicy
+        if ($null -ne $providerPolicy -and $providerPolicy.enabled -eq $true) {
+            $agyMaxAge = 30
+            if ($null -ne $providerPolicy.telemetryMaxAgeMinutes) {
+                $parsedAgyMaxAge = ConvertTo-QuotaPercent -Value $providerPolicy.telemetryMaxAgeMinutes.gemini
+                if ($null -ne $parsedAgyMaxAge) { $agyMaxAge = $parsedAgyMaxAge }
+            }
+            $agyTimeout = 60
+            $parsedAgyTimeout = ConvertTo-QuotaPercent -Value $providerPolicy.agyUsageTimeoutSeconds
+            if ($null -ne $parsedAgyTimeout -and $parsedAgyTimeout -gt 0) { $agyTimeout = $parsedAgyTimeout }
+            $null = Update-AgyQuotaTelemetry -Path (Get-AgyQuotaTelemetryPath) -MaxAgeMinutes $agyMaxAge -TimeoutSeconds $agyTimeout
+        }
+    } catch {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "쿼터 텔레메트리 갱신 실패(무시): $($_.Exception.Message)" WARN }
+    }
+}
+
+function Get-TeamQuotaPlanContext {
+    param(
+        [string]$PacketPath,
+        [object]$ProfileConfig,
+        [object]$StageConfig,
+        [string]$ProviderHealthPath,
+        [object]$RuntimeRoleBinding,
+        [string]$PlanningProfileName,
+        [string]$QaProfileName,
+        [string]$IntegrationProfileName,
+        [string]$DefaultImplTeam,
+        [switch]$RefreshTelemetry,
+        [hashtable]$OverrideStates = $null,
+        [datetime]$Now = (Get-Date)
+    )
+    if ([string]::IsNullOrWhiteSpace($ProviderHealthPath)) {
+        $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
+        $ProviderHealthPath = Join-Path $stateRoot 'provider-health.json'
+    }
+    if ($RefreshTelemetry) { Update-TeamQuotaTelemetryForDispatch -ProfileConfig $ProfileConfig }
+    if ([string]::IsNullOrWhiteSpace($DefaultImplTeam)) { $DefaultImplTeam = Get-DefaultImplTeamFromRoute -Config $ProfileConfig }
+    if ($RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['implementationRoute'] -and -not [string]::IsNullOrWhiteSpace([string]$RuntimeRoleBinding.implementationRoute)) {
+        $routeDefaultTeam = Get-TeamIdFromRouteName ([string]$RuntimeRoleBinding.implementationRoute)
+        if ($routeDefaultTeam) {
+            if ($routeDefaultTeam -eq 'opencode-free') { $routeDefaultTeam = 'opencode' }
+            $DefaultImplTeam = $routeDefaultTeam
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($PlanningProfileName) -and $RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['planningProfile']) {
+        $PlanningProfileName = [string]$RuntimeRoleBinding.planningProfile
+    }
+    $explicitQaProfile = Get-TeamPlanExplicitProfile -Role qa -RuntimeRoleBinding $RuntimeRoleBinding -Config $ProfileConfig
+    $explicitIntegrationProfile = Get-TeamPlanExplicitProfile -Role integration -RuntimeRoleBinding $RuntimeRoleBinding -Config $ProfileConfig
+    if (-not [string]::IsNullOrWhiteSpace($explicitQaProfile)) { $QaProfileName = $explicitQaProfile }
+    if (-not [string]::IsNullOrWhiteSpace($explicitIntegrationProfile)) { $IntegrationProfileName = $explicitIntegrationProfile }
+    if ([string]::IsNullOrWhiteSpace($QaProfileName)) {
+        if ($RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['qaProfile'] -and -not [string]::IsNullOrWhiteSpace([string]$RuntimeRoleBinding.qaProfile)) {
+            $QaProfileName = [string]$RuntimeRoleBinding.qaProfile
+        } elseif ($StageConfig -and $StageConfig.ContainsKey('qa') -and $StageConfig['qa'].ProfileChain -and @($StageConfig['qa'].ProfileChain).Count -gt 0) {
+            $QaProfileName = [string]@($StageConfig['qa'].ProfileChain)[0]
+        } elseif ($ProfileConfig -and $ProfileConfig.roles -and $ProfileConfig.roles.PSObject.Properties['qa']) {
+            $QaProfileName = [string]$ProfileConfig.roles.qa
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($IntegrationProfileName)) {
+        if ($RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['integrationProfile'] -and -not [string]::IsNullOrWhiteSpace([string]$RuntimeRoleBinding.integrationProfile)) {
+            $IntegrationProfileName = [string]$RuntimeRoleBinding.integrationProfile
+        } elseif ($StageConfig -and $StageConfig.ContainsKey('integration') -and $StageConfig['integration'].ProfileChain -and @($StageConfig['integration'].ProfileChain).Count -gt 0) {
+            $IntegrationProfileName = [string]@($StageConfig['integration'].ProfileChain)[0]
+        } elseif ($ProfileConfig -and $ProfileConfig.roles -and $ProfileConfig.roles.PSObject.Properties['integration']) {
+            $IntegrationProfileName = [string]$ProfileConfig.roles.integration
+        }
+    }
+    $details = Get-TeamQuotaStateDetails -Config $ProfileConfig -ClaudeQuotaPath (Get-QuotaTelemetryPath) -CodexSessionsRoot (Get-CodexQuotaSessionsRoot) -AgyQuotaPath (Get-AgyQuotaTelemetryPath) -ProviderHealthPath $ProviderHealthPath -Now $Now
+    $states = @{}
+    foreach ($t in @('claude', 'codex', 'gemini', 'opencode-go', 'opencode-free')) {
+        if ($details.ContainsKey($t)) { $states[$t] = [string]$details[$t].State }
+    }
+    if ($null -ne $OverrideStates) {
+        foreach ($k in $OverrideStates.Keys) { $states[$k] = [string]$OverrideStates[$k] }
+    }
+    $completed = Get-CompletedStageAssignmentsForTeamPlan -PacketPath $PacketPath -PlanningProfileName $PlanningProfileName
+    $implContributingTeams = @(Get-ChainRuntimeImplTeams)
+    $implTeam = $DefaultImplTeam
+    if ($RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['implementationRoute'] -and -not [string]::IsNullOrWhiteSpace([string]$RuntimeRoleBinding.implementationRoute)) {
+        $mapped = Get-TeamIdFromRouteName ([string]$RuntimeRoleBinding.implementationRoute)
+        if ($mapped) { $implTeam = $mapped }
+    }
+    if ($completed.ContainsKey('impl') -and @($completed.impl)[0] -eq 'completed') {
+        # 구현 기록 자체가 없으면(다른 PC·로그 정리) 배정된 라우트의 팀을 구현 팀으로 본다 — 자기 작업 QA 방지.
+        $implRuntime = $null
+        try { $implRuntime = Read-ChainRuntime } catch { $implRuntime = $null }
+        if ($null -eq $implRuntime -or $null -eq $implRuntime.stages -or $null -eq $implRuntime.stages.impl) { $completed.impl = @($implTeam) }
+    }
+    $fixed = Get-TeamPlanFixedAssignees -RuntimeRoleBinding $RuntimeRoleBinding -PlanningProfileName $PlanningProfileName -QaProfileName $QaProfileName -IntegrationProfileName $IntegrationProfileName -ImplTeam $implTeam
+    $plan = Resolve-QuotaTeamPlan -TeamStates $states -DefaultImplTeam $DefaultImplTeam -CompletedStages $completed -FixedAssignees $fixed -ImplContributingTeams $implContributingTeams -PreferredTeams @{ qa = (Get-TeamPlanProfileTeam $explicitQaProfile); integration = (Get-TeamPlanProfileTeam $explicitIntegrationProfile) }
+    # 같은 팀이 맡으면 팀 기본 프로필 대신 원래 지정·유도된 프로필을 그대로 쓴다.
+    $plan | Add-Member -NotePropertyName PreferredProfiles -NotePropertyValue @{ qa = $QaProfileName; integration = $IntegrationProfileName } -Force
+    return [pscustomobject]@{
+        Plan = $plan
+        States = $states
+        Details = $details
+        Completed = $completed
+        Fixed = $fixed
+        DefaultImplTeam = $DefaultImplTeam
+        ImplTeam = $implTeam
+        ProviderHealthPath = $ProviderHealthPath
+    }
+}
+
+function Get-TeamSwitchReasonText {
+    param([object]$Details, [string]$Team)
+    if ($null -ne $Details -and $Details.ContainsKey($Team)) {
+        $r = ([string]$Details[$Team].Reason).ToLowerInvariant()
+        if ($r -like '*five-hour*' -or $r -like '*fivehour*') { return "five-hour: $r" }
+        if ($r -like '*weekly*') { return "weekly: $r" }
+        if ($r -eq 'over-cap' -or $r -eq 'hard-cap') { return "weekly: $r" }
+        if (-not [string]::IsNullOrWhiteSpace($r)) { return "quota: $r" }
+    }
+    return 'quota-exhausted'
+}
+
+function Set-StageTeamPlanConfig {
+    param(
+        [string]$Stage,
+        [object]$TeamPlan,
+        [hashtable]$StageConfig,
+        [object]$ProfileConfig,
+        [object]$PipelineRouting,
+        [string]$RepoRoot,
+        [object]$StateDetails = $null,
+        [switch]$ForceFreeModel
+    )
+    $result = [ordered]@{ Applied = $false; Reassignment = $null; Blocked = $false; Reason = $null }
+    if ($Stage -notin @('impl', 'qa', 'integration')) { return [pscustomobject]$result }
+    if ($null -eq $TeamPlan -or $null -eq $TeamPlan.Stages) { return [pscustomobject]$result }
+    $stagePlan = $TeamPlan.Stages.$Stage
+    if ($null -eq $stagePlan) { return [pscustomobject]$result }
+    if ($stagePlan.Action -in @('stop', 'wait')) {
+        $result.Blocked = $true
+        $result.Reason = "$($Stage) team plan action=$($stagePlan.Action) reason=$($stagePlan.Reason)"
+        return [pscustomobject]$result
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$stagePlan.Team)) { return [pscustomobject]$result }
+    $team = [string]$stagePlan.Team
+    $currentConfig = $StageConfig[$Stage]
+    $previousTeam = $null
+    if ($currentConfig.ContainsKey('Team') -and -not [string]::IsNullOrWhiteSpace([string]$currentConfig.Team)) { $previousTeam = [string]$currentConfig.Team }
+
+    if ($Stage -eq 'impl') {
+        # 사람이 완료한 구현처럼 팀을 알 수 없으면 현재 라우트를 유지한다.
+        if ($team -notin @('opencode', 'opencode-free', 'gemini', 'codex')) { return [pscustomobject]$result }
+        $routeName = Resolve-TeamPlanImplementationRoute -Team $team -Config $ProfileConfig
+        if ($team -eq 'opencode' -and $ProfileConfig.roles -and $ProfileConfig.roles.PSObject.Properties['impl']) {
+            $configuredRoute = [string]$ProfileConfig.roles.impl
+            if ($configuredRoute -in @('independent-planned', 'claude-planned')) { $routeName = $configuredRoute }
+        }
+        if ($team -eq 'opencode' -and $null -ne $PipelineRouting -and $PipelineRouting.PSObject.Properties['ImplementationRoute'] -and (Get-TeamIdFromRouteName ([string]$PipelineRouting.ImplementationRoute)) -eq 'opencode') {
+            $routeName = [string]$PipelineRouting.ImplementationRoute
+        }
+        if (($ForceFreeModel -or ($ProfileConfig.PSObject.Properties['preferCost'] -and [string]$ProfileConfig.preferCost -eq 'free')) -and $ProfileConfig.routes -and $ProfileConfig.routes.PSObject.Properties['free-implementation']) {
+            $routeName = 'free-implementation'
+            $team = 'opencode-free'
+        }
+        if ($null -eq $ProfileConfig.routes -or $null -eq $ProfileConfig.routes.$routeName) {
+            $result.Blocked = $true
+            $result.Reason = "Unknown implementation route for team ${team}: $routeName"
+            return [pscustomobject]$result
+        }
+        $routeModels = @($ProfileConfig.routes.$routeName)
+        if ($TeamPlan.ClaudeProxied) {
+            $filtered = @()
+            foreach ($m in $routeModels) {
+                $fam = ''
+                if ($ProfileConfig.modelCatalog -and $ProfileConfig.modelCatalog.$m) { $fam = [string]$ProfileConfig.modelCatalog.$m.family }
+                if ($fam -eq 'glm') { continue }
+                $filtered += $m
+            }
+            if ($filtered.Count -gt 0) { $routeModels = @($filtered) }
+        }
+        if ($routeModels.Count -eq 0) {
+            $result.Blocked = $true
+            $result.Reason = "Empty implementation route for team ${team}: $routeName"
+            return [pscustomobject]$result
+        }
+        $adapterMap = @{}
+        $modelMap = @{}
+        foreach ($slot in $routeModels) {
+            $meta = $null
+            if ($ProfileConfig.modelCatalog) { $meta = $ProfileConfig.modelCatalog.$slot }
+            $slotAdapter = 'opencode'
+            if ($meta -and $meta.PSObject.Properties['adapter'] -and $meta.adapter) { $slotAdapter = [string]$meta.adapter }
+            $adapterMap[$slot] = $slotAdapter
+            if ($meta -and $meta.PSObject.Properties['invokeModel'] -and $meta.invokeModel) { $modelMap[$slot] = [string]$meta.invokeModel }
+        }
+        $firstSlot = [string]$routeModels[0]
+        if ($currentConfig.ContainsKey('ModelChain')) { $currentConfig.Remove('ModelChain') }
+        if ($currentConfig.ContainsKey('ProfileChain')) { $currentConfig.Remove('ProfileChain') }
+        if ($currentConfig.ContainsKey('AdapterChain')) { $currentConfig.Remove('AdapterChain') }
+        $currentConfig.ModelFallback = @($routeModels)
+        $currentConfig.AdapterMap = $adapterMap
+        $currentConfig.ModelMap = $modelMap
+        $currentConfig.Adapter = if ($adapterMap.ContainsKey($firstSlot)) { [string]$adapterMap[$firstSlot] } else { 'opencode' }
+        $currentConfig.Model = $firstSlot
+        $currentConfig.Team = $team
+        if ($currentConfig.Adapter -eq 'antigravity' -and -not $currentConfig.ContainsKey('ProjectId')) {
+            $currentConfig.ProjectId = Resolve-AntigravityProjectId -RepositoryRoot $RepoRoot
+        }
+        if ($null -ne $PipelineRouting -and $PipelineRouting.PSObject.Properties['ImplementationRoute']) {
+            $PipelineRouting.ImplementationRoute = $routeName
+            $PipelineRouting.ImplementationAdapter = [string]$currentConfig.Adapter
+            $PipelineRouting.ImplementationModels = @($routeModels)
+        }
+    } else {
+        $role = if ($Stage -eq 'qa') { 'qa' } else { 'integration' }
+        $profileName = Resolve-TeamPlanProfileName -Team $team -Role $role
+        if ($TeamPlan.PSObject.Properties['PreferredProfiles'] -and (Get-TeamPlanProfileTeam ([string]$TeamPlan.PreferredProfiles[$role])) -eq $team) {
+            $profileName = [string]$TeamPlan.PreferredProfiles[$role]
+        }
+        if ([string]::IsNullOrWhiteSpace($profileName) -or $null -eq $ProfileConfig.profiles.$profileName) {
+            $result.Blocked = $true
+            $result.Reason = "No profile for team ${team} role ${role}"
+            return [pscustomobject]$result
+        }
+        $implFamilies = @()
+        if ($StageConfig.ContainsKey('impl')) {
+            foreach ($slot in @($StageConfig['impl'].ModelFallback)) {
+                if ($ProfileConfig.modelCatalog -and $ProfileConfig.modelCatalog.$slot) {
+                    $fam = [string]$ProfileConfig.modelCatalog.$slot.family
+                    if (-not [string]::IsNullOrWhiteSpace($fam) -and $fam -ne 'unknown' -and $implFamilies -notcontains $fam) { $implFamilies += $fam }
+                }
+            }
+        }
+        $chainNames = Resolve-ProfileChain -ProfileName $profileName -Config $ProfileConfig
+        $slots = Resolve-StageProfileSlots -ProfileNames $chainNames -Config $ProfileConfig -ImplementerFamilies $implFamilies -Stage $Stage
+        if ($slots.Count -eq 0) {
+            $result.Blocked = $true
+            $result.Reason = "No eligible $Stage slots for team $team (profile $profileName)"
+            return [pscustomobject]$result
+        }
+        $currentConfig.ModelChain = @($slots | ForEach-Object { $_.Model })
+        $currentConfig.AdapterChain = @($slots | ForEach-Object { $_.Adapter })
+        $currentConfig.ProfileChain = @($slots | ForEach-Object { $_.Name })
+        $currentConfig.Adapter = [string]$slots[0].Adapter
+        $currentConfig.Model = [string]$slots[0].Model
+        $currentConfig.Team = $team
+        if ($currentConfig.Adapter -eq 'antigravity' -and -not $currentConfig.ContainsKey('ProjectId')) {
+            $currentConfig.ProjectId = Resolve-AntigravityProjectId -RepositoryRoot $RepoRoot
+        }
+        if ($Stage -eq 'qa' -and $null -ne $PipelineRouting -and $PipelineRouting.PSObject.Properties['QaProfile']) {
+            $resolvedProfile = Resolve-RoleProfile -Role qa -Config $ProfileConfig -ExplicitProfile $profileName
+            $PipelineRouting.QaProfile = $resolvedProfile
+        }
+        if ($Stage -eq 'integration' -and $null -ne $PipelineRouting -and $PipelineRouting.PSObject.Properties['IntegrationProfile']) {
+            $resolvedProfile = Resolve-RoleProfile -Role integration -Config $ProfileConfig -ExplicitProfile $profileName
+            $PipelineRouting.IntegrationProfile = $resolvedProfile
+        }
+    }
+    $result.Applied = $true
+    if (-not [string]::IsNullOrWhiteSpace($previousTeam) -and $previousTeam -ne $team) {
+        $reasonText = Get-TeamSwitchReasonText -Details $StateDetails -Team $previousTeam
+        $result.Reassignment = [ordered]@{ stage = $Stage; from = $previousTeam; to = $team; reason = $reasonText }
+    }
+    return [pscustomobject]$result
+}
+
+function Write-FinalPendingArtifact {
+    param([string]$TaskId, [string]$LogDir, [object]$Extra = $null)
+    $path = "$LogDir/$TaskId-final-pending.json"
+    $abs = Resolve-RepoPath $path
+    $parent = Split-Path -Parent $abs
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $value = [ordered]@{
+        schemaVersion = 1
+        taskId = $TaskId
+        stage = 'integration'
+        state = 'final_pending'
+        recordedAt = [datetime]::UtcNow.ToString('o')
+    }
+    if ($null -ne $Extra) {
+        foreach ($p in @($Extra.PSObject.Properties)) { $value[$p.Name] = $p.Value }
+    }
+    Write-AtomicJson -Path $abs -Value $value -Depth 6
+    return $abs
+}
+
+function Get-FinalPendingEntries {
+    param([string]$LogDir)
+    $entries = @()
+    $abs = Resolve-RepoPath $LogDir
+    if (-not (Test-Path -LiteralPath $abs)) { return $entries }
+    foreach ($file in @(Get-ChildItem -LiteralPath $abs -Filter '*-final-pending.json' -File -ErrorAction SilentlyContinue)) {
+        $name = $file.Name
+        $idx = $name.LastIndexOf('-final-pending.json')
+        if ($idx -le 0) { continue }
+        $taskId = $name.Substring(0, $idx)
+        $entries += [pscustomobject]@{ TaskId = $taskId; Path = $file.FullName }
+    }
+    return $entries
+}
+
+function Test-TaskPacketArchived {
+    param([string]$TaskId)
+    if ([string]::IsNullOrWhiteSpace($TaskId)) { return $false }
+    $packetsDir = Resolve-RepoPath '.agents/briefs/packets'
+    $active = @()
+    if (Test-Path -LiteralPath $packetsDir) {
+        $active = @(Get-ChildItem -LiteralPath $packetsDir -Filter "$TaskId-*.md" -File -ErrorAction SilentlyContinue)
+    }
+    if ($active.Count -gt 0) { return $false }
+    $archiveDir = Resolve-RepoPath '.agents/briefs/archive'
+    if (Test-Path -LiteralPath $archiveDir) {
+        $archived = @(Get-ChildItem -LiteralPath $archiveDir -Filter "$TaskId-*.md" -File -ErrorAction SilentlyContinue)
+        if ($archived.Count -gt 0) { return $true }
+    }
+    return $false
+}
+
+function Clear-FinalPendingMarkersForResolvedPackets {
+    param([string]$LogDir)
+    $cleared = @()
+    foreach ($entry in @(Get-FinalPendingEntries -LogDir $LogDir)) {
+        if (Test-TaskPacketArchived -TaskId $entry.TaskId) {
+            try {
+                Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+                $cleared += $entry.TaskId
+            } catch { }
+        }
+    }
+    return $cleared
+}
+
+function Assert-FinalPendingDoesNotBlockTask {
+    param([string]$TaskId, [string]$LogDir, [string]$CurrentStage = $null)
+    # Returns blocking entry or $null. Same task is never blocked (resume allowed).
+    $normCurrent = if (Get-Command Get-NormalizedTaskId -ErrorAction SilentlyContinue) { Get-NormalizedTaskId -TaskId $TaskId } else { ($TaskId -replace '[-_\s]', '').ToUpperInvariant() }
+    foreach ($entry in @(Get-FinalPendingEntries -LogDir $LogDir)) {
+        $entryTask = if (Get-Command Get-NormalizedTaskId -ErrorAction SilentlyContinue) { Get-NormalizedTaskId -TaskId $entry.TaskId } else { ($entry.TaskId -replace '[-_\s]', '').ToUpperInvariant() }
+        if ($entryTask -eq $normCurrent) { continue }
+        return $entry
+    }
+    return $null
+}
+
+function Set-PacketQaQuotaSkipEvidence {
+    param([string]$PacketPath, [string]$TaskId, [string]$LogDir, [object]$TeamStates, [object[]]$ImplTeams = @())
+    if (-not [string]::IsNullOrWhiteSpace($PacketPath) -and (Test-Path -LiteralPath $PacketPath)) {
+        $null = Set-PacketCheckboxes -PacketPath $PacketPath -Indexes @(4) -Annotation 'QA 생략 — 쿼터 소진'
+    }
+    $skipPath = "$LogDir/$TaskId-qa-skip.json"
+    $abs = Resolve-RepoPath $skipPath
+    $parent = Split-Path -Parent $abs
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $stateOut = [ordered]@{}
+    if ($null -ne $TeamStates) {
+        if ($TeamStates -is [System.Collections.IDictionary]) {
+            foreach ($k in $TeamStates.Keys) { $stateOut[[string]$k] = [string]$TeamStates[$k] }
+        }
+    }
+    $value = [ordered]@{
+        schemaVersion = 1
+        taskId = $TaskId
+        stage = 'qa'
+        verdict = 'skipped_quota'
+        reason = 'QA 생략 — 쿼터 소진'
+        recordedAt = [datetime]::UtcNow.ToString('o')
+        teamStates = $stateOut
+        implTeams = @($ImplTeams)
+    }
+    Write-AtomicJson -Path $abs -Value $value -Depth 6
+    Clear-QaQuotaSkipFailureMarker -TaskId $TaskId -LogDir $LogDir
+    return $abs
+}
+
+# QA를 실제로 실행하면 이전 생략 근거(파일·패킷 표식)는 무효다. 남겨 두면 ⑤가 새 QA verdict를 무시하거나 막힌다.
+function Clear-StaleQaQuotaSkipEvidence {
+    param([string]$PacketPath, [string]$TaskId, [string]$LogDir)
+    $skipAbs = Resolve-RepoPath "$LogDir/$TaskId-qa-skip.json"
+    if (Test-Path -LiteralPath $skipAbs) {
+        Remove-Item -LiteralPath $skipAbs -Force
+        Write-Log "이전 QA 생략 근거 삭제: $TaskId-qa-skip.json" INFO
+    }
+    if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return }
+    $text = [System.IO.File]::ReadAllText($PacketPath, [System.Text.Encoding]::UTF8)
+    $clean = [regex]::Replace($text, '(?m)^(\s*-\s*\[[ xX]\][^\r\n]*④[^\r\n]*?)[ \t]*QA\s*생략\s*—\s*쿼터\s*소진', '$1')
+    if ($clean -ne $text) { [System.IO.File]::WriteAllText($PacketPath, $clean, (New-Object System.Text.UTF8Encoding($false))) }
+}
+
 function Test-PipelineRoleContention {
     param(
         [string]$ImplPrincipal,
@@ -1594,7 +2083,7 @@ function Complete-StageFailure {
         if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 -Encoding UTF8 | ForEach-Object { Write-Host "    $_" } }
     }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
-    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter
+    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team)
     return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt }
 }
 
@@ -1613,7 +2102,7 @@ function Complete-StageExitFailure {
     $logAbs = Resolve-RepoPath $LogRel
     if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 | ForEach-Object { Write-Host "    $_" } }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
-    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter
+    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team)
     return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt }
 }
 
@@ -1673,6 +2162,52 @@ function Dispatch-Stage {
     $config = $StageConfig[$Stage]
     $logRel = $config.LogFile
     $quotaPreempted = $null
+    $script:StageTeamReassignments = @()
+    $stagePacketPath = $null
+    $stageTeamPlanContext = $null
+
+    # CFG139 P3: 단계 시작 직전 P1으로 팀 배정을 확정한다. 외부 텔레메트리 갱신은 실제 실행 때만.
+    try {
+        if (Get-Command Find-PacketByTaskId -ErrorAction SilentlyContinue) {
+            try { $stagePacketPath = Find-PacketByTaskId -SearchTaskId $TaskId -ProjectPath $RepoRoot } catch { $stagePacketPath = $null }
+        }
+        $stageDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
+        $stageTeamPlanContext = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageDefaultImpl -RefreshTelemetry:(-not $DryRun) -Now (Get-Date)
+        $stagePlanEntry = $stageTeamPlanContext.Plan.Stages.$Stage
+        if ($null -ne $stagePlanEntry) {
+            if ($Stage -eq 'qa' -and $stageTeamPlanContext.Plan.Stages.integration.Action -eq 'wait') {
+                return @{ Success = $false; FinalPending = $true; FailureReason = '최종 대기' }
+            }
+            if ($stagePlanEntry.Action -eq 'skip' -and $Stage -eq 'qa') {
+                if ($DryRun -or $stagePlanEntry.Reason -eq 'completed') {
+                    Write-Log "[$Stage] 이미 완료된 단계 — 팀 계획 skip(completed)" INFO
+                    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $null; CycleId = 0; QaSkipped = $true; VerifyPassed = $true; Warnings = @() }
+                }
+                $null = Set-PacketQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir -TeamStates $stageTeamPlanContext.States -ImplTeams @($stageTeamPlanContext.Plan.Stages.impl.Teams)
+                Write-Log '⚠️ [qa] QA 생략 — 쿼터 소진 (QA를 맡을 다른 팀 없음)' WARN
+                return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $null; CycleId = 0; QaSkipped = $true; VerifyPassed = $true; Warnings = @() }
+            }
+            if ($stagePlanEntry.Action -eq 'wait' -and $Stage -eq 'integration') {
+                Write-Log '⚠️ [integration] 최종 대기 — Integration 담당 팀 없음 (final_pending)' WARN
+                return @{ Success = $false; FailureReason = '최종 대기 — 최종 담당 팀 없음'; QaDispatchedAt = $null; CycleId = 0; FinalPending = $true; QuotaPreempted = $quotaPreempted }
+            }
+            if ($stagePlanEntry.Action -eq 'stop') {
+                $stageStopReason = "팀 배정 중단 — $($stagePlanEntry.Reason)"
+                Write-Log "⛔ [$Stage] $stageStopReason" ERROR
+                return @{ Success = $false; FailureReason = $stageStopReason; QaDispatchedAt = $null; QuotaTeamBlocked = $true; QuotaPreempted = $quotaPreempted }
+            }
+            $stageApplyResult = Set-StageTeamPlanConfig -Stage $Stage -TeamPlan $stageTeamPlanContext.Plan -StageConfig $StageConfig -ProfileConfig $script:ProfileConfig -PipelineRouting $script:PipelineRouting -RepoRoot $RepoRoot -StateDetails $stageTeamPlanContext.Details -ForceFreeModel:([bool]$script:ForceFreeModel)
+            if ($stageApplyResult.Blocked) {
+                Write-Log "⚠️ [$Stage] 팀 배정 적용 불가(원래 배정으로 진행): $($stageApplyResult.Reason)" WARN
+            }
+            if ($stageApplyResult.Reassignment) {
+                $script:StageTeamReassignments = @($stageApplyResult.Reassignment)
+                Write-Log ("쿼터 팀 전환: {0} {1} → {2} ({3})" -f $Stage, $stageApplyResult.Reassignment.from, $stageApplyResult.Reassignment.to, $stageApplyResult.Reassignment.reason) INFO
+            }
+        }
+    } catch {
+        if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 배정 계산 실패(원래 배정으로 진행): $($_.Exception.Message)" WARN }
+    }
 
     # 컨텍스트 측정은 순수 관측이다 — 여기서 난 예외로 파이프라인이 멈춰서는 안 된다.
     try { Measure-ContextBytes -Stage $Stage } catch { Write-Log "[context-size] 측정 실패(무시하고 진행): $($_.Exception.Message)" WARN }
@@ -1918,9 +2453,26 @@ function Dispatch-Stage {
             if (Get-Command Add-PushProhibitionNotice -ErrorAction SilentlyContinue) {
                 $basePrompt = Add-PushProhibitionNotice -Prompt $basePrompt -PacketPath $pushPolicyPacket
             }
+            if (Get-Command Test-QaQuotaSkipEvidence -ErrorAction SilentlyContinue) {
+                $integrationQaSkip = Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogDir -PacketPath $pushPolicyPacket
+                if ($integrationQaSkip.Valid) {
+                    $qaSkipPromptLine = 'QA가 생략됐으니 전체 변경분을 처음부터 검토하고, 완료 보고에 `QA 생략 — 쿼터 소진`을 따로 적는다.'
+                    if ($basePrompt.IndexOf($qaSkipPromptLine, [System.StringComparison]::Ordinal) -lt 0) { $basePrompt = "$basePrompt $qaSkipPromptLine" }
+                    if (Get-Command Test-QuotaSkipSensitivePushRestriction -ErrorAction SilentlyContinue) {
+                        if (Test-QuotaSkipSensitivePushRestriction -PacketPath $pushPolicyPacket -QaSkipped $true) {
+                            $integrationPushRestricted = $true
+                            $sensitiveInstruction = Get-SensitiveChangePushProhibitionInstruction
+                            if ($basePrompt.IndexOf($sensitiveInstruction, [System.StringComparison]::Ordinal) -lt 0) { $basePrompt = "$basePrompt [push 금지] $sensitiveInstruction" }
+                        }
+                    }
+                }
+            }
         }
     }
     $qaDispatchedAt = Clear-QaArtifacts -Stage $Stage -Config $config
+    if ($Stage -eq 'qa' -and (Get-Command Clear-StaleQaQuotaSkipEvidence -ErrorAction SilentlyContinue)) {
+        Clear-StaleQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir
+    }
     if ($Stage -eq 'integration') { Clear-IntegrationVerdict -Config $config }
     Invoke-SessionHealthCheck -Stage $Stage
     $preflight = Invoke-StagePreflightGate -Stage $Stage -config $config -Cycle $cycle -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
@@ -1967,6 +2519,18 @@ function Dispatch-Stage {
     $abnormalExitCode = $null
     $originalFailureOutcome = $null
 
+    $teamSwitchCount = 0
+    $stageQuotaOutcomeSeen = $false
+    $stageNonQuotaFailureSeen = $false
+    $stageTeamOutOverrides = @{}
+    $stageSwitchLoop = $true
+    while ($stageSwitchLoop) {
+    $models = Resolve-ModelChain -Config $config -Stage $Stage
+    $modelIndex = 0
+    if ($models.Count -eq 0) {
+        $outcome = 'quota'
+        $stageQuotaOutcomeSeen = $true
+    }
     while ($modelIndex -lt $models.Count) {
         $model = $models[$modelIndex]
         $pollutionSameModel = 0
@@ -2102,6 +2666,8 @@ function Dispatch-Stage {
             break
         }
         if ($outcome -eq 'ok') { break }
+        if ($outcome -in @('quota', 'billing')) { $stageQuotaOutcomeSeen = $true }
+        else { $stageNonQuotaFailureSeen = $true }
         if ($outcome -eq 'pollution_restored') {
             # CFG097: 같은 모델 재시도(2회)를 소진했거나 사람 개입 상한(3회)에 도달했다.
             # pollution_restored는 결정론적 실패가 아니므로 원장 1회 상한으로 영구 블록되지 않는다.
@@ -2124,21 +2690,30 @@ function Dispatch-Stage {
         $attemptFailures += "${model}: $reason"
         $previousAttemptModel = $model
         $fClass = Get-FailureClass -Outcome $outcome
-        $sig = Get-FailureSignature -FailureClass $fClass -Adapter $config.Adapter -Reason $reason
-        $rec = Record-StageAttempt -Stage $Stage -Signature $sig -FailureClass $fClass
+        $quotaSwitchable = ($outcome -in @('quota', 'billing') -and $teamSwitchCount -lt 3)
+        $ledgerClass = if ($quotaSwitchable) { 'transient' } else { $fClass }
+        $sig = Get-FailureSignature -FailureClass $ledgerClass -Adapter $config.Adapter -Reason $reason
+        if ($quotaSwitchable) {
+            # CFG139 R1: 팀 전환이 가능한 쿼터·과금 실패는 원장 시도 상한에 적재하지 않는다.
+            # (같은 팀의 모든 슬롯을 시도하고 팀 전환으로 이어 간다.)
+            $lastDeterministicSig = $null
+            $consecutiveDeterministicCount = 0
+        } else {
+            $rec = Record-StageAttempt -Stage $Stage -Signature $sig -FailureClass $ledgerClass
 
-        # CFG024 §6-4: 동일 결정적 실패 서명 2회 연속 시 전역 실패 판정(체인 중단). 로컬 상태 3개를
-        # 함께 돌려줘야 해서 인라인 유지(CFG040 결정) — 루프 제어를 도우미로 옮기면 분산 위험이 크다.
-        if ($fClass -eq 'deterministic' -and $sig -eq $lastDeterministicSig) {
-            $consecutiveDeterministicCount++
-            if ($consecutiveDeterministicCount -ge 2) {
-                Write-Log "⚠️ [$Stage] 동일 결정적 실패 서명($sig) 연속 2회 발생 — 전역 실패로 판정하고 체인 즉시 중단" WARN
-                $modelIndex = $models.Count
-                continue
+            # CFG024 §6-4: 동일 결정적 실패 서명 2회 연속 시 전역 실패 판정(체인 중단). 로컬 상태 3개를
+            # 함께 돌려줘야 해서 인라인 유지(CFG040 결정) — 루프 제어를 도우미로 옮기면 분산 위험이 크다.
+            if ($ledgerClass -eq 'deterministic' -and $sig -eq $lastDeterministicSig) {
+                $consecutiveDeterministicCount++
+                if ($consecutiveDeterministicCount -ge 2) {
+                    Write-Log "⚠️ [$Stage] 동일 결정적 실패 서명($sig) 연속 2회 발생 — 전역 실패로 판정하고 체인 즉시 중단" WARN
+                    $modelIndex = $models.Count
+                    continue
+                }
+            } elseif ($fClass -eq 'deterministic') {
+                $lastDeterministicSig = $sig
+                $consecutiveDeterministicCount = 1
             }
-        } elseif ($fClass -eq 'deterministic') {
-            $lastDeterministicSig = $sig
-            $consecutiveDeterministicCount = 1
         }
 
         # CFG138(R1): argument_too_long은 프롬프트가 원인이므로 폴백 없이 즉시 중단한다.
@@ -2150,6 +2725,60 @@ function Dispatch-Stage {
             Write-Log "⚠️ [$Stage] $model 에서 $reason — 다음 모델로 전환: $($models[$modelIndex])" WARN
             Write-KilledLeftover -Before $before -Stage $Stage -Context "$reason — 모델 전환"
         }
+    }
+
+    # CFG139 P3: 단계 안에서 쿼터 사유로 모든 슬롯이 실패하면 그 팀을 out으로 두고 다시 계산한다(최대 3회).
+    $canTrySwitch = ($outcome -ne 'ok' -and $stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3)
+    if ($canTrySwitch) {
+        $currentTeam = if ($config.ContainsKey('Team')) { [string]$config.Team } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($currentTeam)) {
+            $outTeamKey = if ($currentTeam -eq 'opencode') { 'opencode-go' } else { $currentTeam }
+            $overrideStates = @{}
+            foreach ($prevOutKey in $stageTeamOutOverrides.Keys) { $overrideStates[$prevOutKey] = $stageTeamOutOverrides[$prevOutKey] }
+            $overrideStates[$outTeamKey] = 'out'
+            $switchApplied = $false
+            try {
+                $switchDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
+                $switchCtx = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $switchDefaultImpl -OverrideStates $overrideStates -Now (Get-Date)
+                $switchStagePlan = $switchCtx.Plan.Stages.$Stage
+                if ($Stage -in @('qa','integration') -and $switchCtx.Plan.Stages.integration.Action -eq 'wait') {
+                    return @{ Success = $false; FinalPending = $true; FailureReason = '최종 대기' }
+                }
+                if ($null -ne $switchStagePlan -and $switchStagePlan.Action -eq 'run') {
+                    $beforeSwitchAdapter = [string]$config.Adapter
+                    $switchApply = Set-StageTeamPlanConfig -Stage $Stage -TeamPlan $switchCtx.Plan -StageConfig $StageConfig -ProfileConfig $script:ProfileConfig -PipelineRouting $script:PipelineRouting -RepoRoot $RepoRoot -StateDetails $switchCtx.Details -ForceFreeModel:([bool]$script:ForceFreeModel)
+                    if ($switchApply.Applied -and $switchApply.Reassignment) {
+                        $stageTeamOutOverrides = $overrideStates
+                        $teamSwitchCount++
+                        $script:StageTeamReassignments += @($switchApply.Reassignment)
+                        try { Record-ChainRuntime -Stage $Stage -Model $model -Status 'quota_exhausted' -Reason ("quota team switch {0} -> {1}" -f $currentTeam, $switchApply.Reassignment.to) -Adapter $beforeSwitchAdapter -Team $currentTeam } catch { }
+                        Write-Log ("쿼터 팀 전환({0}/3): {1} {2} → {3} ({4})" -f $teamSwitchCount, $Stage, $switchApply.Reassignment.from, $switchApply.Reassignment.to, $switchApply.Reassignment.reason) INFO
+                        $lastDeterministicSig = $null
+                        $consecutiveDeterministicCount = 0
+                        $attemptFailures = @()
+                        $outcome = $null
+                        $exit = $null
+                        $stageQuotaOutcomeSeen = $false
+                        $stageNonQuotaFailureSeen = $false
+                        $previousAttemptModel = $null
+                        $switchApplied = $true
+                    }
+                } elseif ($null -ne $switchStagePlan -and $switchStagePlan.Action -eq 'skip' -and $Stage -eq 'qa') {
+                    $null = Set-PacketQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir -TeamStates $switchCtx.States -ImplTeams @($switchCtx.Plan.Stages.impl.Teams)
+                    Write-Log '⚠️ [qa] QA 생략 — 쿼터 소진 (모든 QA 팀 소진)' WARN
+                    return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; QaSkipped = $true; VerifyPassed = $true; QuotaPreempted = $quotaPreempted; Warnings = @() }
+                } else {
+                    if ($null -ne $switchStagePlan) {
+                        Write-Log ("⚠️ [{0}] 팀 전환 후보 없음(action={1}, reason={2}) — 더 이상 전환하지 않음" -f $Stage, $switchStagePlan.Action, $switchStagePlan.Reason) WARN
+                    }
+                }
+            } catch {
+                if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "팀 전환 재계산 실패: $($_.Exception.Message)" WARN }
+            }
+            if ($switchApplied) { continue }
+        }
+    }
+    break
     }
 
     # CFG136(R5): Auto Push: false 패킷이면 Integration 전후 @{u}를 비교해 push 발생을 WARN·요약 경고로 남긴다.
@@ -2192,7 +2821,7 @@ function Dispatch-Stage {
         $failReason = $verifyResult.FailureReason
         if ($verifyResult.Retried) { $failReason = "$failReason (auto-retry also failed)" }
         Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
-        Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
+        Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter -Team ([string]$config.Team)
         return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
     }
 
@@ -2233,7 +2862,7 @@ function Dispatch-Stage {
             $failReason = "integration verdict blocked: $($gate.Reason)"
             Write-Log "⛔ [integration] Integration verdict 미통과 — 완료 정리 금지 ($($gate.Reason))" ERROR
             Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
-            Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter
+            Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter -Team ([string]$config.Team)
             return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; IntegrationVerdictBlocked = $true; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
         }
     }
@@ -2257,7 +2886,13 @@ function Dispatch-Stage {
         Write-Log '✅ [integration] 검증 성공 — 완료 정리 허용 (⑤ 체크·router DONE·아카이브·완료 커밋 가능)' INFO
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
-    Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter
+    Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter -Team ([string]$config.Team)
+    if ($Stage -eq 'integration') {
+        try {
+            $finalPendingPath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
+            if (Test-Path -LiteralPath $finalPendingPath) { Remove-Item -LiteralPath $finalPendingPath -Force -ErrorAction SilentlyContinue }
+        } catch { }
+    }
     return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; SealReason = $sealReason; AbnormalExitCode = $abnormalExitCode; VerifyPassed = $true; IntegrationVerdict = $integrationVerdict; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
 }
 
@@ -2381,8 +3016,10 @@ function Invoke-StageWithLock {
         # 성공/실패 어느 쪽이든 마커 상태를 확정한다 — 실패는 다음 실행까지 눈에 남고, 성공은 즉시 지운다.
         $result = Dispatch-Stage -Stage $Stage -PromptOverride $PromptOverride
         $cycleId = if ($result.CycleId) { [int]$result.CycleId } else { 0 }
-        Write-SyntheticQaVerdict -Stage $Stage -Result $result -CycleNumber $cycleId
-        Ensure-QaLedger -Stage $Stage -Result $result
+        if (-not $result.QaSkipped -and -not $result.FinalPending) {
+            Write-SyntheticQaVerdict -Stage $Stage -Result $result -CycleNumber $cycleId
+            Ensure-QaLedger -Stage $Stage -Result $result
+        }
         if ($result.Success) {
             # CFG105: ⑤ Integration이 완료 정리로 패킷을 packets/에서 archive/로 옮겼을 수 있다.
             # 고정 경로를 재해석해 후처리(⑤ 자동 체크·라우터 행 갱신·Scope 이탈 판정)가 이동 후에도
@@ -2413,6 +3050,10 @@ function Invoke-StageWithLock {
             # CFG017: 승인 대기는 failure 마커를 남기지 않는다 — 승인 기록 파일 자체가 상태·감사 증거다.
             # 자동 재시도 계기가 될 만한 "실패" 흔적을 남기지 않기 위함이다.
             Write-Log "[$Stage] 승인 대기 — failure 마커 대신 승인 기록이 상태를 나타냅니다 ($($result.ApprovalPath))" INFO
+        }
+        elseif ($result.FinalPending) {
+            # CFG139 P6: 최종 대기는 실패가 아니다 — 실패·차단 마커를 만들지 않고 시도 횟수도 소비하지 않는다.
+            Write-Log "[$Stage] 최종 대기(final_pending) — failure 마커 없이 종료합니다" INFO
         }
         else {
             # CFG131(P4): verdict가 blocked/missing/stale이어도 에이전트가 이미 ⑤를 체크했거나 패킷을
@@ -2468,6 +3109,7 @@ function Resolve-DispatchPlan {
         [Parameter(Mandatory=$false)][switch]$ManualAbort,
         [Parameter(Mandatory=$false)][switch]$ChallengeReview,
         [Parameter(Mandatory=$false)][switch]$ResealQaVerdict,
+        [Parameter(Mandatory=$false)][switch]$ClearFinalPending,
         # CFG091(CFG-BL-071 (b)): 최초 봉인이 누락된 유효 QA verdict를 사후 봉인하는 관리자 액션.
         [Parameter(Mandatory=$false)][switch]$SealQaVerdict,
         # CFG134(P4/R6): QA verdict=blocked를 사용자 결정으로 해제하는 사람 전용 관리자 액션.
@@ -2484,6 +3126,20 @@ function Resolve-DispatchPlan {
         [Parameter(Mandatory=$false)][string]$ProfileModule,
         [Parameter(Mandatory=$false)][string]$ProfileConfigPath
     )
+
+    # ── CFG139: 최종 대기 표시 해제 스위치 ───────────────────────────────────
+    if ($ClearFinalPending) {
+        if ($Chain -or $Stage) {
+            Write-Log '오류: -ClearFinalPending은 -Chain/-Stage와 함께 사용할 수 없습니다.' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'ClearFinalPending cannot be combined with Chain or Stage' }
+        }
+        if ($ResetStageLedger -or $ManualComplete -or $ManualAbort -or $ResealQaVerdict -or $SealQaVerdict -or $AcceptBlockedQaVerdict -or $MarkProviderCooldown -or $ClearProviderCooldown -or $ChallengeReview) {
+            Write-Log '오류: -ClearFinalPending은 다른 관리자 액션 스위치와 조합할 수 없습니다.' ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = 'ClearFinalPending cannot be combined with admin-action switches' }
+        }
+        Validate-TaskId -Id $TaskId
+        return [pscustomobject]@{ EarlyExit = $true; ExitCode = 0; Reason = 'ClearFinalPending requested'; Action = 'clearFinalPending'; ActionTaskId = $TaskId }
+    }
 
     # ── CFG134(P4/R6): QA blocked verdict 사용자 해제 (실행 대신 관리자 액션) ──
     # 다른 관리자 스위치 분기보다 먼저 평가해야 -ResealQaVerdict 등과의 조합이 조용히 타 스위치를
@@ -2572,6 +3228,24 @@ function Resolve-DispatchPlan {
     }
 
     Validate-TaskId -Id $TaskId
+
+    if (-not $ResetStageLedger -and -not $ManualComplete -and -not $ManualAbort -and -not $ResealQaVerdict -and -not $SealQaVerdict -and -not $ChallengeReview) {
+        $finalLogDir = if ([string]::IsNullOrWhiteSpace($LogDir)) { '.agents/briefs/logs' } else { $LogDir }
+        if (Get-Command Clear-FinalPendingMarkersForResolvedPackets -ErrorAction SilentlyContinue) {
+            $clearedFinal = @(Clear-FinalPendingMarkersForResolvedPackets -LogDir $finalLogDir)
+            if ($clearedFinal.Count -gt 0) {
+                Write-Log ("✅ 최종 대기 표시 정리(패킷 아카이브 확인): {0}" -f ($clearedFinal -join ', ')) INFO
+            }
+        }
+        if (Get-Command Assert-FinalPendingDoesNotBlockTask -ErrorAction SilentlyContinue) {
+            $blockFinal = Assert-FinalPendingDoesNotBlockTask -TaskId $TaskId -LogDir $finalLogDir -CurrentStage $Stage
+            if ($null -ne $blockFinal) {
+                $blockFinalMsg = "다른 작업 $($blockFinal.TaskId)이 최종 대기(final_pending) 상태입니다 — 같은 저장소에서 다른 작업을 디스패치할 수 없습니다. 표시 파일: $($blockFinal.Path)"
+                Write-Log "⛔ $blockFinalMsg" ERROR
+                return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = $blockFinalMsg }
+            }
+        }
+    }
 
     if ($ResetStageLedger) {
         if (-not $Stage) {
@@ -2760,6 +3434,7 @@ function Resolve-DispatchPlan {
                 integrationAdapter = $packetIntegrationAdapter
                 implementationRoute = $packetImplRoute
                 roleContentionAck = $packetRoleContentionAck
+                fixedRoles = @($runtimeBinding.FixedRoles)
             }
             Write-Log ("Planning profile: {0} [source: packet Runtime Role Binding]" -f $planningProfile) INFO
         } elseif ($runtimeBinding.Error) {
@@ -2775,7 +3450,68 @@ function Resolve-DispatchPlan {
         }
     }
 
-    $pipelineRouting = Resolve-PipelineRouting -Config $profileConfig -PlanningProfile $planningProfile -PlanningAdapter $planningAdapter -QaProfile $packetQaProfile -QaAdapter $packetQaAdapter -IntegrationProfile $packetIntegrationProfile -IntegrationAdapter $packetIntegrationAdapter -ImplementationRoute $packetImplRoute
+    # CFG139 P2/P3/P4: 기획 담당도 P1 판정에 따라 팀이 바뀐다(패킷 담당은 사용자 고정이 아니면 변경 가능).
+    $initialTeamReassignments = @()
+    try {
+        $preStateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
+        $preHealthPath = Join-Path $preStateRoot 'provider-health.json'
+        $preDetails = Get-TeamQuotaStateDetails -Config $profileConfig -ClaudeQuotaPath (Get-QuotaTelemetryPath) -CodexSessionsRoot (Get-CodexQuotaSessionsRoot) -AgyQuotaPath (Get-AgyQuotaTelemetryPath) -ProviderHealthPath $preHealthPath -Now (Get-Date)
+        $preStates = @{}
+        foreach ($tk in @('claude', 'codex', 'gemini', 'opencode-go', 'opencode-free')) {
+            if ($preDetails.ContainsKey($tk)) { $preStates[$tk] = [string]$preDetails[$tk].State }
+        }
+        $preDefaultImpl = Get-DefaultImplTeamFromRoute -Config $profileConfig
+        $curPlanningTeam = Get-TeamIdFromProfileName $planningProfile
+        $preFixed = @{}
+        $preFixedRoles = @()
+        if ($runtimeRoleBinding.PSObject.Properties['fixedRoles'] -and $null -ne $runtimeRoleBinding.fixedRoles) { $preFixedRoles = @($runtimeRoleBinding.fixedRoles) }
+        if ($preFixedRoles -contains 'planning' -and $curPlanningTeam) { $preFixed.planning = $curPlanningTeam }
+        $preCompleted = @{}
+        if ($checkPipelinePacket -and (Get-Command Get-PacketPipelineStatus -ErrorAction SilentlyContinue)) {
+            try {
+                $preStatus = Get-PacketPipelineStatus -PacketPath $checkPipelinePacket
+                if ($null -ne $preStatus -and $preStatus.HasPipelineStatus) {
+                    $planningDone = @($preStatus.Items | Where-Object { [int]$_.Index -eq 1 -and $_.Checked }).Count -gt 0
+                    if ($planningDone) {
+                        # CFG139 P1: 이미 끝난 기획 단계의 실제 담당은 고정한다.
+                        if ($curPlanningTeam) { $preCompleted.planning = @($curPlanningTeam) } else { $preCompleted.planning = @('completed') }
+                    }
+                }
+            } catch { $preCompleted = @{} }
+        }
+        $prePlan = Resolve-QuotaTeamPlan -TeamStates $preStates -DefaultImplTeam $preDefaultImpl -CompletedStages $preCompleted -FixedAssignees $preFixed
+        if ($prePlan.Stages.planning.Action -eq 'stop') {
+            $preReason = "기획 담당 팀 확정 불가: $($prePlan.Stages.planning.Reason)"
+            Write-Log "⛔ [team-plan] $preReason" ERROR
+            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = $preReason }
+        }
+        $curKey = if ($curPlanningTeam -eq 'opencode') { 'opencode-go' } else { $curPlanningTeam }
+        $curState = if ($curKey -and $preStates.ContainsKey($curKey)) { ([string]$preStates[$curKey]).ToLowerInvariant() } else { 'unknown' }
+        $keepCurrent = ($curState -in @('ok', 'unknown'))
+        if ($curPlanningTeam -eq 'claude') {
+            $ocState = if ($preStates.ContainsKey('opencode-go')) { ([string]$preStates['opencode-go']).ToLowerInvariant() } else { 'unknown' }
+            $keepCurrent = $keepCurrent -or ($ocState -ne 'out')
+        }
+        if (-not $keepCurrent -and $preFixedRoles -notcontains 'planning') {
+            $newPlanTeam = [string]$prePlan.Stages.planning.Team
+            if ($newPlanTeam -and $newPlanTeam -ne $curPlanningTeam) {
+                $newProfile = Resolve-TeamPlanProfileName -Team $newPlanTeam -Role planning
+                if ($newProfile -and $profileConfig.profiles.$newProfile) {
+                    $preReasonText = Get-TeamSwitchReasonText -Details $preDetails -Team $curPlanningTeam
+                    Write-Log "쿼터 팀 전환: planning $curPlanningTeam → $newPlanTeam (profile $newProfile, $preReasonText)" INFO
+                    $initialTeamReassignments += [ordered]@{ stage = 'planning'; from = $curPlanningTeam; to = $newPlanTeam; reason = $preReasonText }
+                    $planningProfile = $newProfile
+                    $planningAdapter = [string]$profileConfig.profiles.$newProfile.adapter
+                    $runtimeRoleBinding | Add-Member -NotePropertyName planningProfile -NotePropertyValue $planningProfile -Force
+                    $runtimeRoleBinding | Add-Member -NotePropertyName planningAdapter -NotePropertyValue $planningAdapter -Force
+                }
+            }
+        }
+    } catch {
+        if (Get-Command Get-TeamQuotaStateDetails -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 기획 판정 실패(현행 기획 담당 유지): $($_.Exception.Message)" WARN }
+    }
+
+    $pipelineRouting = Resolve-PipelineRouting -Config $profileConfig -PlanningProfile $planningProfile -PlanningAdapter $planningAdapter -QaProfile $packetQaProfile -QaAdapter $packetQaAdapter -IntegrationProfile $packetIntegrationProfile -IntegrationAdapter $packetIntegrationAdapter -ImplementationRoute $packetImplRoute -AllowReassignment
     $resolvedStageConfig.impl.ModelFallback = @($pipelineRouting.ImplementationModels)
     $resolvedStageConfig.impl.ModelFallback = @(Resolve-ForceFreeModelChain -ModelFallback $resolvedStageConfig.impl.ModelFallback -ProfileConfig $profileConfig -ForceFreeModel $ForceFreeModel)
 
@@ -2827,40 +3563,67 @@ function Resolve-DispatchPlan {
     }
     $resolvedStageConfig.integration.ReportFile = "$TaskLogPrefix-integration-last.md"
 
+    if (Get-Command Get-TeamIdFromProfileName -ErrorAction SilentlyContinue) {
+        if (-not $resolvedStageConfig.impl.ContainsKey('Team')) {
+            $implTeamNominal = Get-TeamIdFromRouteName ([string]$pipelineRouting.ImplementationRoute)
+            if (-not $implTeamNominal) { $implTeamNominal = 'opencode' }
+            $resolvedStageConfig.impl.Team = $implTeamNominal
+        }
+        if (-not $resolvedStageConfig.qa.ContainsKey('Team')) {
+            $qaTeamNominal = Get-TeamIdFromProfileName $pipelineRouting.QaProfile.Name
+            if ($qaTeamNominal) { $resolvedStageConfig.qa.Team = $qaTeamNominal }
+        }
+        if (-not $resolvedStageConfig.integration.ContainsKey('Team')) {
+            $intTeamNominal = Get-TeamIdFromProfileName $pipelineRouting.IntegrationProfile.Name
+            if ($intTeamNominal) { $resolvedStageConfig.integration.Team = $intTeamNominal }
+        }
+    }
+
     $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
     $providerHealthPath = Join-Path $stateRoot 'provider-health.json'
 
-    $implPrincipal = if ($implFirstSlot -and $profileConfig.modelCatalog -and $profileConfig.modelCatalog.$implFirstSlot) {
-        if ($profileConfig.modelCatalog.$implFirstSlot.principal) { [string]$profileConfig.modelCatalog.$implFirstSlot.principal } else { [string]$resolvedStageConfig.impl.Adapter }
-    } else { [string]$resolvedStageConfig.impl.Adapter }
-
-    $qaPrincipal = if ($pipelineRouting.QaProfile) {
-        $qaModel = $pipelineRouting.QaProfile.Model
-        if ($profileConfig.modelCatalog -and $profileConfig.modelCatalog.$qaModel -and $profileConfig.modelCatalog.$qaModel.principal) {
-            [string]$profileConfig.modelCatalog.$qaModel.principal
-        } else {
-            [string]$pipelineRouting.QaProfile.Adapter
+    # CFG139 R3: P1로 확정된 배정에 대해 구현·QA·최종 팀의 역할 경합을 검사한다(fail-closed).
+    $initialPlanBlocked = $false
+    $initialPlanBlockReason = $null
+    try {
+        $initialDefaultImplTeam = Get-DefaultImplTeamFromRoute -Config $profileConfig
+        $initialPlanContext = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $profileConfig -StageConfig $resolvedStageConfig -ProviderHealthPath $providerHealthPath -RuntimeRoleBinding $runtimeRoleBinding -PlanningProfileName $planningProfile -QaProfileName $pipelineRouting.QaProfile.Name -IntegrationProfileName $pipelineRouting.IntegrationProfile.Name -DefaultImplTeam $initialDefaultImplTeam
+        $initialPlanObj = $initialPlanContext.Plan
+        foreach ($st in @('impl', 'qa', 'integration')) {
+            $stPlan = $initialPlanObj.Stages.$st
+            if ($null -ne $stPlan -and $stPlan.Action -eq 'stop' -and $stPlan.Reason -eq 'role-contention') {
+                $initialPlanBlocked = $true
+                $initialPlanBlockReason = "$st role-contention"
+            }
+            $initialStageApply = Set-StageTeamPlanConfig -Stage $st -TeamPlan $initialPlanObj -StageConfig $resolvedStageConfig -ProfileConfig $profileConfig -PipelineRouting $pipelineRouting -RepoRoot $RepoRoot -StateDetails $initialPlanContext.Details -ForceFreeModel:$ForceFreeModel
+            if ($initialStageApply -and $initialStageApply.Reassignment) {
+                $initialTeamReassignments += $initialStageApply.Reassignment
+            }
         }
-    } else { $null }
-
-    $integrationPrincipal = if ($pipelineRouting.IntegrationProfile) {
-        $intModel = $pipelineRouting.IntegrationProfile.Model
-        if ($profileConfig.modelCatalog -and $profileConfig.modelCatalog.$intModel -and $profileConfig.modelCatalog.$intModel.principal) {
-            [string]$profileConfig.modelCatalog.$intModel.principal
-        } else {
-            [string]$pipelineRouting.IntegrationProfile.Adapter
+        $implSet = @()
+        if ($initialPlanObj.Stages.impl.Teams -and @($initialPlanObj.Stages.impl.Teams).Count -gt 0) {
+            $implSet = @($initialPlanObj.Stages.impl.Teams | ForEach-Object { [string]$_ })
+        } elseif ($initialPlanObj.Stages.impl.Team) { $implSet = @([string]$initialPlanObj.Stages.impl.Team) }
+        $qaTeamNominalCheck = if ($initialPlanObj.Stages.qa.Action -eq 'run') { [string]$initialPlanObj.Stages.qa.Team } else { $null }
+        $finalTeamNominalCheck = if ($initialPlanObj.Stages.integration.Action -eq 'run') { [string]$initialPlanObj.Stages.integration.Team } else { $null }
+        $planContentionDetails = @()
+        if ($qaTeamNominalCheck) {
+            if ($implSet -contains $qaTeamNominalCheck) { $planContentionDetails += "impl & qa share team '$qaTeamNominalCheck'" }
+            if ($finalTeamNominalCheck -and $qaTeamNominalCheck -eq $finalTeamNominalCheck) { $planContentionDetails += "qa & integration share team '$qaTeamNominalCheck'" }
         }
-    } else { $null }
-
-    $contentionCheck = Test-PipelineRoleContention -ImplPrincipal $implPrincipal -QaPrincipal $qaPrincipal -IntegrationPrincipal $integrationPrincipal
-    if ($contentionCheck.Contention) {
-        if ([string]::IsNullOrWhiteSpace($packetRoleContentionAck)) {
-            Write-Log "⛔ [role-contention] 파이프라인 단계 간 principal 경합 감지: $($contentionCheck.Details)" ERROR
-            Write-Log "동일 principal(계정/어댑터)이 복수 단계를 수행하면 쿼터 경합 또는 독립성 훼손이 발생할 수 있습니다. 패킷에 '- Role Contention Ack: <사유>'를 명시하거나 역할을 분리하세요." ERROR
-            return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = "Role contention detected without Ack: $($contentionCheck.Details)" }
-        } else {
-            Write-Log "⚠️ [role-contention] 파이프라인 단계 간 principal 경합 ($($contentionCheck.Details)) — Role Contention Ack 확인됨: $packetRoleContentionAck" WARN
+        if ($finalTeamNominalCheck -and $implSet -contains $finalTeamNominalCheck) { $planContentionDetails += "impl & integration share team '$finalTeamNominalCheck'" }
+        if ($planContentionDetails.Count -gt 0) {
+            $initialPlanBlocked = $true
+            if (-not $initialPlanBlockReason) { $initialPlanBlockReason = ($planContentionDetails -join '; ') }
         }
+        $implFirstSlot = [string]@($resolvedStageConfig.impl.ModelFallback)[0]
+    } catch {
+        if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 배정 계산 실패(원래 배정으로 진행): $($_.Exception.Message)" WARN }
+    }
+    if ($initialPlanBlocked) {
+        $initialPlanMsg = "역할 경합 — 확정 배정에서 구현·QA·최종 팀이 겹칩니다: $initialPlanBlockReason"
+        Write-Log "⛔ [role-contention] $initialPlanMsg" ERROR
+        return [pscustomobject]@{ EarlyExit = $true; ExitCode = 1; Reason = $initialPlanMsg }
     }
 
     Write-Log "planner=$planningProfile/$planningAdapter impl-route=$($pipelineRouting.ImplementationRoute) impl=$implFirstSlot(adapter=$($resolvedStageConfig.impl.Adapter)) qa=$($resolvedStageConfig.qa.Adapter)/$($resolvedStageConfig.qa.Model) project=$($resolvedStageConfig.qa.ProjectId) integration=$($resolvedStageConfig.integration.Adapter)/$($resolvedStageConfig.integration.Model)" INFO
@@ -2889,6 +3652,7 @@ function Resolve-DispatchPlan {
         PlanningProfile = $planningProfile
         PlanningAdapter = $planningAdapter
         ImplFirstSlot = $implFirstSlot
+        TeamReassignments = @($initialTeamReassignments)
     }
 }
 
@@ -3050,6 +3814,17 @@ function Invoke-DispatchChain {
             Clear-ProviderCooldown -Principal $Plan.ActionPrincipal
             return 0
         }
+        if ($Plan.Action -eq 'clearFinalPending') {
+            $cfpLogDir = if ([string]::IsNullOrWhiteSpace($LogDir)) { '.agents/briefs/logs' } else { $LogDir }
+            $cfpPath = Resolve-RepoPath "$cfpLogDir/$($Plan.ActionTaskId)-final-pending.json"
+            if (Test-Path -LiteralPath $cfpPath) {
+                Remove-Item -LiteralPath $cfpPath -Force -ErrorAction SilentlyContinue
+                Write-Log "🧹 최종 대기 표시 해제: $($Plan.ActionTaskId)" INFO
+            } else {
+                Write-Log "ℹ️ 최종 대기 표시가 없습니다: $($Plan.ActionTaskId)" INFO
+            }
+            return 0
+        }
         return [int]$Plan.ExitCode
     }
 
@@ -3093,7 +3868,7 @@ function Invoke-DispatchChain {
         if ($liveActivity) {
             Write-Log "⛔ 자동 연쇄/재개 중단 — 살아 있는 단계 실행이 있어 재개하지 않습니다: $liveActivity" ERROR
             Write-Log '살아 있는 lease·락·승인 대기를 보존한 채 종료합니다. 실행이 끝난 뒤 다시 재개하세요.' ERROR
-            Write-ChainSummary -State 'blocked' -Stages @() -Warnings @("살아 있는 실행으로 인한 재개 보류 — $liveActivity") -StartedAt (Get-Date) -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore (Get-TreeState) -TreeAfter (Get-TreeState) -QaVerdict @{ verdict = $null; fresh = $false } -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+            Write-ChainSummary -State 'blocked' -Stages @() -Warnings @("살아 있는 실행으로 인한 재개 보류 — $liveActivity") -StartedAt (Get-Date) -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore (Get-TreeState) -TreeAfter (Get-TreeState) -QaVerdict @{ verdict = $null; fresh = $false } -TeamReassignments @($Plan.TeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
             return 1
         }
         $chainStartedAt = Get-Date
@@ -3104,6 +3879,10 @@ function Invoke-DispatchChain {
         $chainIntegrationVerdict = $null
         $chainStages = @()
         $chainStageWarnings = New-Object System.Collections.Generic.List[string]
+        $chainTeamReassignments = @()
+        if ($Plan.PSObject.Properties['TeamReassignments'] -and $null -ne $Plan.TeamReassignments) {
+            foreach ($seedReassign in @($Plan.TeamReassignments)) { if ($null -ne $seedReassign) { $chainTeamReassignments += $seedReassign } }
+        }
         $effectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
         $allStages = @('impl','qa','integration')
         $effectiveIndex = [array]::IndexOf($allStages, $effectiveStage)
@@ -3119,13 +3898,27 @@ function Invoke-DispatchChain {
             }
         }
         if ($effectiveIndex -lt 0) {
-            Write-ChainSummary -State 'completed' -Stages @() -Warnings @('packet has no incomplete executable stage') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter $chainTreeBefore -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+            Write-ChainSummary -State 'completed' -Stages @() -Warnings @('packet has no incomplete executable stage') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter $chainTreeBefore -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
             Write-Log '✅ 패킷에 미완료 실행 단계가 없습니다 — 재디스패치 없이 종료' SUCCESS
             if (Get-Command Remove-ImplPrestage -ErrorAction SilentlyContinue) { Remove-ImplPrestage -TaskId $TaskId }
             return 0
         }
         $stagesToRun = @($allStages[$effectiveIndex..($allStages.Count - 1)])
         Write-Log "유효 시작 단계: $effectiveStage (완료 단계 재디스패치 금지)" INFO
+        if ($effectiveStage -in @('qa', 'integration')) {
+            try {
+                $preLoopDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
+                $preLoopCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $preLoopDefaultImpl -Now (Get-Date)
+                if ($preLoopCtx.Plan.Stages.integration.Action -eq 'wait') {
+                    if ($DryRun) { return 1 }
+                    $fpExtra = [pscustomobject]@{ reason = 'final-pending'; teamStates = $preLoopCtx.States }
+                    $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir -Extra $fpExtra
+                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-Log '⏸️ [final_pending] 최종 담당 팀이 없어 최종 대기 상태로 종료합니다 — 회복된 팀이 생기면 같은 작업을 다시 실행하세요.' WARN
+                    return 1
+                }
+            } catch { if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "팀 배정 계산 실패(현행 배정 유지): $($_.Exception.Message)" WARN } }
+        }
         # ── CFG121(B): 체인 프리플라이트 verify — 환경성 실패(하류 사본 드리프트 등)를 ② 스폰 전에
         # 차단한다. -Chain에서만 동작하며 -DryRun·-SkipPreflightVerify면 생략한다. 기본(캐시) 모드로
         # 1회 실행하고 단계 원장(ledger)·attempt 번호를 소비하지 않는다. 실패 마커는 $effectiveStage에
@@ -3153,7 +3946,7 @@ function Invoke-DispatchChain {
                 Write-Log "❌ [preflight] $preflightReason" ERROR
                 Write-FailureMarker -Stage $effectiveStage -Reason $preflightReason
                 try { [System.Console]::Beep() } catch { }
-                Write-ChainSummary -State 'failed' -Stages @() -Warnings $preflightWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -Reason $preflightReason -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'failed' -Stages @() -Warnings $preflightWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -Reason $preflightReason -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                 return 1
             }
             Write-Log "✅ [preflight] 프리플라이트 verify 통과 — 체인 진행" SUCCESS
@@ -3169,6 +3962,44 @@ function Invoke-DispatchChain {
             Record-ChainRuntime -Stage 'planning' -Model $planningModel -Status 'success' -Reason 'Runtime Role Binding planning identity' -ProfileName $planningProfile
         }
         foreach ($stage in $stagesToRun) {
+            try {
+                $stageLoopDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
+                $stageLoopCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageLoopDefaultImpl -Now (Get-Date)
+                $stageLoopPlan = $stageLoopCtx.Plan.Stages.$stage
+                if ($stage -in @('qa', 'integration') -and $stageLoopCtx.Plan.Stages.integration.Action -eq 'wait') {
+                    if ($DryRun) { return 1 }
+                    $fpExtraLoop = [pscustomobject]@{ reason = 'final-pending'; teamStates = $stageLoopCtx.States }
+                    $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir -Extra $fpExtraLoop
+                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-Log '⏸️ [final_pending] 최종 담당 팀이 없어 최종 대기 상태로 종료합니다 — 회복된 팀이 생기면 같은 작업을 다시 실행하세요.' WARN
+                    return 1
+                }
+                if ($null -ne $stageLoopPlan -and $stageLoopPlan.Action -eq 'stop') {
+                    $stageStopMsg = "팀 배정 중단(${stage}): $($stageLoopPlan.Reason)"
+                    Write-Log "⛔ $stageStopMsg" ERROR
+                    Write-FailureMarker -Stage $stage -Reason $stageStopMsg
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($stageStopMsg) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    return 1
+                }
+                if (-not $DryRun -and $stage -eq 'qa' -and $null -ne $stageLoopPlan -and $stageLoopPlan.Action -eq 'skip' -and $stageLoopPlan.Reason -ne 'completed') {
+                    $null = Set-PacketQaQuotaSkipEvidence -PacketPath $checkPipelinePacket -TaskId $TaskId -LogDir $LogDir -TeamStates $stageLoopCtx.States -ImplTeams @($stageLoopCtx.Plan.Stages.impl.Teams)
+                    Write-Log '⚠️ [qa] QA 생략 — 쿼터 소진 (QA를 맡을 다른 팀 없음)' WARN
+                    $chainQaVerdict = @{ verdict = 'skipped_quota'; reason = 'QA 생략 — 쿼터 소진'; fresh = $true }
+                    $chainStages += [ordered]@{ stage = 'qa'; success = $true; failureReason = $null; verifyPassed = $true; logPath = $null; qaSkipped = $true }
+                    $checkPipelinePacket = Resolve-PacketPathForPostProcessing -PacketPath $checkPipelinePacket -ProjectPath $RepoRoot
+                    continue
+                }
+                if ($null -ne $stageLoopPlan -and $stageLoopPlan.Action -eq 'run') {
+                    $stageApply = Set-StageTeamPlanConfig -Stage $stage -TeamPlan $stageLoopCtx.Plan -StageConfig $StageConfig -ProfileConfig $script:ProfileConfig -PipelineRouting $script:PipelineRouting -RepoRoot $RepoRoot -StateDetails $stageLoopCtx.Details -ForceFreeModel:([bool]$script:ForceFreeModel)
+                    if ($stageApply.Blocked) {
+                        Write-Log "⚠️ [${stage}] 팀 배정 적용 불가(원래 배정으로 진행): $($stageApply.Reason)" WARN
+                    }
+                    if ($stageApply.Reassignment) {
+                        $chainTeamReassignments += $stageApply.Reassignment
+                        Write-Log ("쿼터 팀 전환: {0} {1} → {2} ({3})" -f $stage, $stageApply.Reassignment.from, $stageApply.Reassignment.to, $stageApply.Reassignment.reason) INFO
+                    }
+                }
+            } catch { if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "팀 배정 계산 실패(현행 배정 유지): $($_.Exception.Message)" WARN } }
             if ($stage -ne $stagesToRun[0]) {
                 $adjCheck = Test-ChainAdjacency -Stage $stage
                 if (-not $adjCheck.Allowed) {
@@ -3182,7 +4013,7 @@ function Invoke-DispatchChain {
                         'model-profiles.local.json의 roles 항목을 편집해 쿼터가 남은 프로필로 재배정'
                     )
                     try { [System.Console]::Beep(1000, 2000); [System.Console]::Beep(800, 2000) } catch { }
-                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($adjReason) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($adjReason) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                     return 1
                 }
             }
@@ -3193,12 +4024,27 @@ function Invoke-DispatchChain {
                 # 읽어 qaVerdict 요약(verdict·userOverride)을 채운다 — chain-summary qaVerdict가
                 # null로 남아 override가 기록되지 않는 누수(R5)를 막는다.
                 if ($stage -eq 'integration' -and -not $DryRun -and $null -eq $chainQaVerdict.verdict) {
-                    $staleQaSummary = Get-StaleQaVerdictSummary -StageConfig $StageConfig
-                    if ($null -ne $staleQaSummary) { $chainQaVerdict = $staleQaSummary }
+                    $loopSkipValid = $false
+                    if (Get-Command Test-QaQuotaSkipEvidence -ErrorAction SilentlyContinue) {
+                        $loopSkipValid = [bool](Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogDir -PacketPath $checkPipelinePacket).Valid
+                    }
+                    if ($loopSkipValid) {
+                        $chainQaVerdict = @{ verdict = 'skipped_quota'; reason = 'QA 생략 — 쿼터 소진'; fresh = $true }
+                    } else {
+                        $staleQaSummary = Get-StaleQaVerdictSummary -StageConfig $StageConfig
+                        if ($null -ne $staleQaSummary) { $chainQaVerdict = $staleQaSummary }
+                    }
                 }
-                if ($stage -eq 'integration' -and -not $DryRun -and -not (Test-QaVerdict -QaDispatchedAt $null)) {
+                $loopGateSkipValid = $false
+                $partialSkip = $false
+                if (Get-Command Test-QaQuotaSkipEvidence -ErrorAction SilentlyContinue) {
+                    $proof = Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogDir -PacketPath $checkPipelinePacket
+                    $loopGateSkipValid = $proof.Valid
+                    $partialSkip = $proof.PacketMarker -or $proof.FilePresent
+                }
+                if ($stage -eq 'integration' -and -not $DryRun -and -not $loopGateSkipValid -and ($partialSkip -or -not (Test-QaVerdict -QaDispatchedAt $null))) {
                     Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                     return 1
                 }
             }
@@ -3212,6 +4058,23 @@ function Invoke-DispatchChain {
                 }
             }
             $result = Invoke-StageWithLock -Stage $stage -PromptOverride '' -CheckPipelineBefore ($stage -eq 'impl') -CheckPipelinePacket $checkPipelinePacket
+            if ($result.FinalPending -and -not $DryRun) {
+                $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir
+                Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                return 1
+            }
+            if (-not $DryRun -and $stage -eq 'integration' -and $result -and $result.Success) {
+                try {
+                    $fpSuccessPath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
+                    if (Test-Path -LiteralPath $fpSuccessPath) { Remove-Item -LiteralPath $fpSuccessPath -Force -ErrorAction SilentlyContinue }
+                } catch { }
+            }
+            if ($script:StageTeamReassignments) {
+                foreach ($stageReassign in @($script:StageTeamReassignments)) {
+                    if ($null -ne $stageReassign) { $chainTeamReassignments += $stageReassign }
+                }
+                $script:StageTeamReassignments = @()
+            }
             # CFG136(R5): 단계 결과의 Warnings(예: Auto Push: false 위반 push 감지)를 체인 요약으로 전달한다.
             if ($null -ne $result) {
                 $resultWarnings = @()
@@ -3274,11 +4137,11 @@ function Invoke-DispatchChain {
                         }
                     } catch { }
                 }
-                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                 Write-Log "❌ [$stage] 파이프라인 중단 (상태: $chainState, 로그: $($StageConfig[$stage].LogFile))" ERROR
                 return 1
             }
-            if ($stage -eq 'qa' -and -not $DryRun -and -not (Test-QaVerdict -QaDispatchedAt $result.QaDispatchedAt -ExpectedCycle $result.CycleId -SealReason $result.SealReason -AbnormalExitCode $result.AbnormalExitCode)) {
+            if ($stage -eq 'qa' -and -not $DryRun -and -not $result.QaSkipped -and -not (Test-QaVerdict -QaDispatchedAt $result.QaDispatchedAt -ExpectedCycle $result.CycleId -SealReason $result.SealReason -AbnormalExitCode $result.AbnormalExitCode)) {
                 $actualQaVerdict = $null
                 try {
                     $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
@@ -3289,24 +4152,28 @@ function Invoke-DispatchChain {
                 } catch { }
                 if ($actualQaVerdict) { $chainQaVerdict = $actualQaVerdict }
                 Write-FailureMarker -Stage 'qa' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
                 return 1
             }
             if ($stage -eq 'qa') {
-                $actualQaVerdict = $null
-                try {
-                    $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
-                    if (Test-Path -LiteralPath $vfPath) {
-                        $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                        $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; fresh = $true; synthetic = [bool]$vfJson.synthetic; userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson }
-                    }
-                } catch { }
-                $chainQaVerdict = if ($actualQaVerdict) { $actualQaVerdict } else { @{ verdict = 'pass'; fresh = $true } }
+                if ($result.QaSkipped) {
+                    $chainQaVerdict = @{ verdict = 'skipped_quota'; reason = 'QA 생략 — 쿼터 소진'; fresh = $true }
+                } else {
+                    $actualQaVerdict = $null
+                    try {
+                        $vfPath = Resolve-RepoPath ($StageConfig['qa'].VerdictFile)
+                        if (Test-Path -LiteralPath $vfPath) {
+                            $vfJson = Get-Content -LiteralPath $vfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                            $actualQaVerdict = @{ verdict = [string]$vfJson.verdict; fresh = $true; synthetic = [bool]$vfJson.synthetic; userOverride = Get-QaVerdictOverrideSummary -VerdictObj $vfJson }
+                        }
+                    } catch { }
+                    $chainQaVerdict = if ($actualQaVerdict) { $actualQaVerdict } else { @{ verdict = 'pass'; fresh = $true } }
+                }
             }
             if ($stage -eq 'qa' -and -not $DryRun -and $result.CycleId) { Resolve-ApprovalRecords -Stage 'qa' -ResolvingCycle $result.CycleId }
             Start-Sleep -Seconds 2
         }
-        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @($chainStageWarnings) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @($chainStageWarnings) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
         Write-Log "🎉 파이프라인 완료 — impl/qa/integration 로그는 $LogDir 참조" SUCCESS
         # CFG105 Done When 2: integration 성공 종료 후 DONE 패킷이 packets/에 남았는지 관찰 경고(비차단).
         if (Get-Command Write-PostChainArchiveWarning -ErrorAction SilentlyContinue) {
@@ -3329,19 +4196,52 @@ function Invoke-DispatchChain {
             }
         }
         $singlePrompt = $Plan.Prompt
+        if ($singleStage -eq 'qa' -or $singleStage -eq 'integration') {
+            try {
+                $singleDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
+                $singleCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $singleDefaultImpl -Now (Get-Date)
+                $singlePlanEntry = $singleCtx.Plan.Stages.$singleStage
+                if ($singleCtx.Plan.Stages.integration.Action -eq 'wait') {
+                    if ($DryRun) { return 1 }
+                    $fpExtraSingle = [pscustomobject]@{ reason = 'final-pending'; teamStates = $singleCtx.States }
+                    $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir -Extra $fpExtraSingle
+                    Write-Log '⏸️ [final_pending] 최종 담당 팀이 없어 최종 대기 상태로 기록합니다.' WARN
+                    return 1
+                }
+                if ($null -ne $singlePlanEntry -and $singlePlanEntry.Action -eq 'stop') {
+                    Write-Log "⛔ [팀 배정 중단] $($singlePlanEntry.Reason)" ERROR
+                    return 1
+                }
+                if (-not $DryRun -and $singleStage -eq 'qa' -and $null -ne $singlePlanEntry -and $singlePlanEntry.Action -eq 'skip' -and $singlePlanEntry.Reason -ne 'completed') {
+                    $null = Set-PacketQaQuotaSkipEvidence -PacketPath $checkPipelinePacket -TaskId $TaskId -LogDir $LogDir -TeamStates $singleCtx.States -ImplTeams @($singleCtx.Plan.Stages.impl.Teams)
+                    Write-Log '⚠️ [qa] QA 생략 — 쿼터 소진 (단독 실행)' WARN
+                    return 0
+                }
+                if ($null -ne $singlePlanEntry -and $singlePlanEntry.Action -eq 'run') {
+                    $null = Set-StageTeamPlanConfig -Stage $singleStage -TeamPlan $singleCtx.Plan -StageConfig $StageConfig -ProfileConfig $script:ProfileConfig -PipelineRouting $script:PipelineRouting -RepoRoot $RepoRoot -StateDetails $singleCtx.Details -ForceFreeModel:([bool]$script:ForceFreeModel)
+                }
+            } catch { if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "팀 배정 계산 실패(현행 배정 유지): $($_.Exception.Message)" WARN } }
+        }
         if ($singleStage -eq 'integration' -and -not $DryRun) {
             if ($Plan.SkipVerdictGate) {
                 Write-Log 'WARNING: -SkipVerdictGate bypasses the standalone integration QA verdict gate.' WARN
             } elseif ((Get-PacketGateTier -PacketPath $checkPipelinePacket) -eq 'light') {
                 Write-Log 'ℹ️ 경량 게이트 등급(패킷 선언) — QA verdict 게이트 생략, ⑤ 그대로 진행' INFO
             } else {
-                if (-not (Test-QaVerdict -QaDispatchedAt $null)) {
+                $singleGateSkipValid = $false
+                $partialSkip = $false
+                if (Get-Command Test-QaQuotaSkipEvidence -ErrorAction SilentlyContinue) {
+                    $proof = Test-QaQuotaSkipEvidence -TaskId $TaskId -LogDir $LogDir -PacketPath $checkPipelinePacket
+                    $singleGateSkipValid = $proof.Valid
+                    $partialSkip = $proof.PacketMarker -or $proof.FilePresent
+                }
+                if (-not $singleGateSkipValid -and ($partialSkip -or -not (Test-QaVerdict -QaDispatchedAt $null))) {
                     Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
                     return 1
                 }
                 # CFG134(R5): 단독 ⑤는 chain-summary를 쓰지 않으므로 게이트 통과 뒤 blocked 사용자 해제가
                 # 확인된 경우에만 WARN 로그로 남기고 ⑤ 프롬프트(DefaultPrompt 및 명시 -Prompt)에 사유 문구를 덧붙인다.
-                $staleQaSummary = Get-StaleQaVerdictSummary -StageConfig $StageConfig
+                $staleQaSummary = if (-not $singleGateSkipValid) { Get-StaleQaVerdictSummary -StageConfig $StageConfig }
                 if ($null -ne $staleQaSummary -and $staleQaSummary.verdict -eq 'blocked' -and $staleQaSummary.userOverride -and -not [string]::IsNullOrWhiteSpace([string]$staleQaSummary.userOverride.reason)) {
                     $overrideReason = [string]$staleQaSummary.userOverride.reason
                     Write-Log "⚠️ [integration] 단독 ⑤ 실행 — QA verdict blocked를 사용자 결정으로 해제($overrideReason) — chain-summary 미작성 경로" WARN
@@ -3357,7 +4257,17 @@ function Invoke-DispatchChain {
         }
         $result = Invoke-StageWithLock -Stage $singleStage -PromptOverride $singlePrompt -CheckPipelineBefore $true -CheckPipelinePacket $checkPipelinePacket
         $ok = $result.Success
-        if ($ok -and $singleStage -eq 'qa' -and -not $DryRun) {
+        if ($result.FinalPending -and -not $DryRun) {
+            $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir
+            return 1
+        }
+        if (-not $DryRun -and $ok -and $singleStage -eq 'integration') {
+            try {
+                $fpSinglePath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
+                if (Test-Path -LiteralPath $fpSinglePath) { Remove-Item -LiteralPath $fpSinglePath -Force -ErrorAction SilentlyContinue }
+            } catch { }
+        }
+        if ($ok -and $singleStage -eq 'qa' -and -not $DryRun -and -not $result.QaSkipped) {
             $ok = Test-QaVerdict -QaDispatchedAt $result.QaDispatchedAt -ExpectedCycle $result.CycleId -SealReason $result.SealReason -AbnormalExitCode $result.AbnormalExitCode
             if (-not $ok) { Write-FailureMarker -Stage 'qa' -Reason 'QA verdict 미통과 — ⑤ 진행 중단' }
             if ($ok -and $result.CycleId) { Resolve-ApprovalRecords -Stage 'qa' -ResolvingCycle $result.CycleId }

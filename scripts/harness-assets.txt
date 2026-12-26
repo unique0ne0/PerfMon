@@ -32,6 +32,7 @@ harness-ledger.ps1
 harness-verdict.ps1
 harness-stage-engine.ps1
 harness-model-chain.ps1
+harness-team-plan.ps1
 harness-session-continuation.ps1
 harness-dispatch-core.ps1
 agy-models.txt

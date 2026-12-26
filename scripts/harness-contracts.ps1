@@ -132,6 +132,39 @@ function Get-IntegrationPushProhibitionInstruction {
     return '커밋까지만 수행하고 원격 push 금지 — 현재 저장소뿐 아니라 패킷이 다루는 외부/공개 저장소 및 sync-configs.ps1 -PushTargets도 금지, 완료 정리 (7) 원격 push 생략 후 verdict=''pass'' 기록'
 }
 
+# CFG139 P5/R6: 패킷 `## Access Readiness`의 `- 민감 변경: 예|아니오`를 읽는다.
+function Get-PacketSensitiveChangePolicy {
+    param([string]$PacketPath)
+    $result = [ordered]@{ Sensitive = 'unknown'; Value = $null; Present = $false }
+    if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return [pscustomobject]$result }
+    $text = Get-Content -LiteralPath $PacketPath -Raw -Encoding UTF8
+    $sectionMatch = [regex]::Match($text, '(?ms)^##\s+Access Readiness\s*$\r?\n(.*?)(?=^##\s+|\z)')
+    if (-not $sectionMatch.Success) { return [pscustomobject]$result }
+    $sectionText = $sectionMatch.Groups[1].Value
+    $fields = [regex]::Matches($sectionText, '(?m)^-[ \t]*민감[ \t]*변경[ \t]*:[ \t]*([^\r\n]*)')
+    if ($fields.Count -ne 1) { return [pscustomobject]$result }
+    $match = $fields[0]
+    $value = $match.Groups[1].Value.Trim().Trim('`')
+    $result.Present = $true
+    $result.Value = $value
+    if ($value -eq '아니오') { $result.Sensitive = 'no' }
+    elseif ($value -eq '예' -or $value -eq 'yes' -or $value -eq 'true') { $result.Sensitive = 'yes' }
+    else { $result.Sensitive = 'unknown' }
+    return [pscustomobject]$result
+}
+
+# CFG139 P5/R6: QA가 생략됐고 민감 변경이 '아니오'가 아니면(누락 포함) push를 금지한다.
+function Test-QuotaSkipSensitivePushRestriction {
+    param([string]$PacketPath, [bool]$QaSkipped)
+    if (-not $QaSkipped) { return $false }
+    $policy = Get-PacketSensitiveChangePolicy -PacketPath $PacketPath
+    return ($policy.Sensitive -ne 'no')
+}
+
+function Get-SensitiveChangePushProhibitionInstruction {
+    return 'QA 생략 — 쿼터 소진 및 민감 변경: 커밋까지만 수행하고 원격 push 전에 사용자 확인을 받는다 — 원격 push 금지, 완료 보고에 QA 생략 사유를 따로 기록'
+}
+
 # CFG136(R4): Auto Push: false 패킷이면 Integration 프롬프트에 push 금지 지시를 멱등하게 주입한다.
 # 호출자가 DefaultPrompt를 쓴 경우와 명시 -Prompt를 준 경우 모두 최종 basePrompt에 적용된다.
 function Add-PushProhibitionNotice {
@@ -163,6 +196,7 @@ function Get-RuntimeRoleBinding {
         IntegrationAdapter = $null
         ImplementationRoute = $null
         RoleContentionAck = $null
+        FixedRoles = $null
         Error = $null
     }
     if (-not $PacketPath -or -not (Test-Path -LiteralPath $PacketPath)) { return [pscustomobject]$result }
@@ -183,8 +217,9 @@ function Get-RuntimeRoleBinding {
     $implRouteMatch = [regex]::Match($sectionText, '(?im)^-\s*(?:Actual\s+Implementation\s+Route|actual\s+implementation\s+route)\s*:\s*`?([^`\r\n]+)`?\s*$')
     $ackMatch = [regex]::Match($sectionText, '(?im)^-\s*(?:Role\s+Contention\s+Ack|role\s+contention\s+ack)\s*:\s*`?([^`\r\n]+)`?\s*$')
     $legacyMatch = [regex]::Match($sectionText, '(?im)^-\s*legacy\s+packet\s*:\s*`?(true|false)`?\s*$')
+    $fixedMatch = [regex]::Match($sectionText, '(?im)^-\s*(?:사용자\s*고정|User\s+Fixed)\s*:\s*`?([^`\r\n]+)`?\s*$')
 
-    $result.Present = $profileMatch.Success -or $adapterMatch.Success -or $qaProfileMatch.Success -or $qaAdapterMatch.Success -or $integrationProfileMatch.Success -or $integrationAdapterMatch.Success -or $implRouteMatch.Success -or $ackMatch.Success -or $legacyMatch.Success
+    $result.Present = $profileMatch.Success -or $adapterMatch.Success -or $qaProfileMatch.Success -or $qaAdapterMatch.Success -or $integrationProfileMatch.Success -or $integrationAdapterMatch.Success -or $implRouteMatch.Success -or $ackMatch.Success -or $legacyMatch.Success -or $fixedMatch.Success
 
     # CFG066 Done When 3: 필드가 하나라도 있으면 레거시가 아니다(명시적 선언이 있으면 따름).
     # 하나라도 있는데 쌍이 안 맞거나 필드가 빠지면 Valid=false + 비어 있지 않은 Error.
@@ -226,6 +261,23 @@ function Get-RuntimeRoleBinding {
     }
     if ($implRouteMatch.Success) {
         $result.ImplementationRoute = $implRouteMatch.Groups[1].Value.Trim()
+    }
+    if ($fixedMatch.Success) {
+        $fixedRaw = $fixedMatch.Groups[1].Value.Trim()
+        $fixedRoles = @()
+        foreach ($token in @($fixedRaw -split '[,，\s]+')) {
+            $roleName = ([string]$token).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($roleName)) { continue }
+            if ($roleName -notin @('planning', 'planning_review', 'impl', 'qa', 'integration')) {
+                $result.Error = "Unknown fixed role in Runtime Role Binding: $token"
+                $result.Valid = $false
+                return [pscustomobject]$result
+            }
+            if ($fixedRoles -notcontains $roleName) { $fixedRoles += $roleName }
+        }
+        $result.FixedRoles = $fixedRoles
+    } else {
+        $result.FixedRoles = @()
     }
     $result.Valid = $true
     return [pscustomobject]$result
