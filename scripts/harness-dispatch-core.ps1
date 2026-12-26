@@ -1397,7 +1397,9 @@ function Get-CompletedStageAssignmentsForTeamPlan {
         $teams = @(Get-ChainRuntimeImplTeams)
         if ($teams.Count -gt 0) { $completed.impl = @($teams) } else { $completed.impl = @('completed') }
     }
-    if ($checked.ContainsKey(4) -and $checked[4]) { $completed.qa = @('completed') }
+    # 구현을 다시 하는 중이면(②·③ 미체크) 이전 ④ 완료는 새 구현의 QA가 아니다.
+    $implDone = (-not $checked.ContainsKey(2) -or $checked[2]) -and (-not $checked.ContainsKey(3) -or $checked[3])
+    if ($implDone -and $checked.ContainsKey(4) -and $checked[4]) { $completed.qa = @('completed') }
     if ($checked.ContainsKey(5) -and $checked[5]) { $completed.integration = @('completed') }
     return $completed
 }
@@ -1781,9 +1783,10 @@ function Set-PacketQaQuotaSkipEvidence {
     return $abs
 }
 
-# QA를 실제로 실행하면 이전 생략 근거(파일·패킷 표식)는 무효다. 남겨 두면 ⑤가 새 QA verdict를 무시하거나 막힌다.
+# 구현이나 QA를 실제로 실행하면 이전 생략 근거(파일·패킷 표식)는 무효다. 남겨 두면 ⑤가 새 QA verdict를 무시하거나 막힌다.
+# 구현을 다시 하면 ④ 체크도 푼다(경량 게이트 패킷의 선언된 생략은 유지).
 function Clear-StaleQaQuotaSkipEvidence {
-    param([string]$PacketPath, [string]$TaskId, [string]$LogDir)
+    param([string]$PacketPath, [string]$TaskId, [string]$LogDir, [switch]$ResetQaCheck)
     $skipAbs = Resolve-RepoPath "$LogDir/$TaskId-qa-skip.json"
     if (Test-Path -LiteralPath $skipAbs) {
         Remove-Item -LiteralPath $skipAbs -Force
@@ -1792,6 +1795,13 @@ function Clear-StaleQaQuotaSkipEvidence {
     if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return }
     $text = [System.IO.File]::ReadAllText($PacketPath, [System.Text.Encoding]::UTF8)
     $clean = [regex]::Replace($text, '(?m)^(\s*-\s*\[[ xX]\][^\r\n]*④[^\r\n]*?)[ \t]*QA\s*생략\s*—\s*쿼터\s*소진', '$1')
+    if ($ResetQaCheck -and (Get-PacketGateTier -PacketPath $PacketPath) -ne 'light') {
+        $section = [regex]::Match($clean, '(?ms)^##\s+Pipeline Status\s*$.*?(?=^##\s|\z)')
+        if ($section.Success) {
+            $reset = [regex]::Replace($section.Value, '(?m)^(\s*-\s*)\[[xX]\](?=\s*④)', '$1[ ]')
+            $clean = $clean.Substring(0, $section.Index) + $reset + $clean.Substring($section.Index + $section.Length)
+        }
+    }
     if ($clean -ne $text) { [System.IO.File]::WriteAllText($PacketPath, $clean, (New-Object System.Text.UTF8Encoding($false))) }
 }
 
@@ -2470,8 +2480,8 @@ function Dispatch-Stage {
         }
     }
     $qaDispatchedAt = Clear-QaArtifacts -Stage $Stage -Config $config
-    if ($Stage -eq 'qa' -and (Get-Command Clear-StaleQaQuotaSkipEvidence -ErrorAction SilentlyContinue)) {
-        Clear-StaleQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir
+    if ($Stage -in @('impl', 'qa') -and (Get-Command Clear-StaleQaQuotaSkipEvidence -ErrorAction SilentlyContinue)) {
+        Clear-StaleQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir -ResetQaCheck:($Stage -eq 'impl')
     }
     if ($Stage -eq 'integration') { Clear-IntegrationVerdict -Config $config }
     Invoke-SessionHealthCheck -Stage $Stage
@@ -3619,6 +3629,22 @@ function Resolve-DispatchPlan {
         $implFirstSlot = [string]@($resolvedStageConfig.impl.ModelFallback)[0]
     } catch {
         if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 배정 계산 실패(원래 배정으로 진행): $($_.Exception.Message)" WARN }
+        # 팀 계산 없이 원래 배정으로 진행하므로 principal 경합을 직접 검사한다(fail-closed).
+        $fallbackPrincipals = @{}
+        foreach ($st in @('impl', 'qa', 'integration')) {
+            $stModel = if ($st -eq 'impl') { [string]@($resolvedStageConfig.impl.ModelFallback)[0] } else { [string]$resolvedStageConfig.$st.Model }
+            $stCatalog = if ($stModel -and $profileConfig.modelCatalog) { $profileConfig.modelCatalog.$stModel } else { $null }
+            $fallbackPrincipals[$st] = if ($stCatalog -and $stCatalog.principal) { [string]$stCatalog.principal } else { [string]$resolvedStageConfig.$st.Adapter }
+        }
+        $contentionCheck = Test-PipelineRoleContention -ImplPrincipal $fallbackPrincipals.impl -QaPrincipal $fallbackPrincipals.qa -IntegrationPrincipal $fallbackPrincipals.integration
+        if ($contentionCheck.Contention) {
+            if ([string]::IsNullOrWhiteSpace($packetRoleContentionAck)) {
+                $initialPlanBlocked = $true
+                $initialPlanBlockReason = [string]$contentionCheck.Details
+            } else {
+                Write-Log "⚠️ [role-contention] $($contentionCheck.Details) — Role Contention Ack 확인됨: $packetRoleContentionAck" WARN
+            }
+        }
     }
     if ($initialPlanBlocked) {
         $initialPlanMsg = "역할 경합 — 확정 배정에서 구현·QA·최종 팀이 겹칩니다: $initialPlanBlockReason"
