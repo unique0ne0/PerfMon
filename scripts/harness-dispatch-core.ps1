@@ -2061,7 +2061,7 @@ function Ensure-PreviousSlotCleared {
 }
 
 function Complete-StageFailure {
-    param([string]$Stage, $Cycle, [string]$Outcome, $AttemptFailures, $Before, [string]$Model, [string]$LogRel, $qaDispatchedAt)
+    param([string]$Stage, $Cycle, [string]$Outcome, $AttemptFailures, $Before, [string]$Model, [string]$LogRel, $qaDispatchedAt, [object]$ImplModelFallback = $null)
 
     $attemptSummary = if ($AttemptFailures.Count -gt 0) { " (시도별 사유: $($AttemptFailures -join '; '))" } else { '' }
     $failureOutcomes = @{
@@ -2093,12 +2093,12 @@ function Complete-StageFailure {
         if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 -Encoding UTF8 | ForEach-Object { Write-Host "    $_" } }
     }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
-    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team)
+    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $ImplModelFallback
     return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt }
 }
 
 function Complete-StageExitFailure {
-    param([string]$Stage, $Cycle, $Exit, [string]$LogRel, [string]$Model, $qaDispatchedAt)
+    param([string]$Stage, $Cycle, $Exit, [string]$LogRel, [string]$Model, $qaDispatchedAt, [object]$ImplModelFallback = $null)
 
     $exitLabel = if ($null -eq $Exit) { '<unknown>' } else { $Exit }
     Write-Log "프로세스 종료 (Exit Code: $exitLabel)" INFO
@@ -2112,7 +2112,7 @@ function Complete-StageExitFailure {
     $logAbs = Resolve-RepoPath $LogRel
     if (Test-Path $logAbs) { Get-Content $logAbs -Tail 15 | ForEach-Object { Write-Host "    $_" } }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
-    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team)
+    Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $ImplModelFallback
     return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt }
 }
 
@@ -2169,12 +2169,51 @@ function Resolve-QaAttemptCompletion {
 
 function Dispatch-Stage {
     param([string]$Stage, [string]$PromptOverride)
+    # CFG140(P2/P3): 슬롯 과금 메타·쿨다운 사유 판정. AST 단위 테스트가 최소 mock으로 Dispatch-Stage만
+    # 불러오는 경우에도 동작하도록 지역 스크립트블록으로 둔다.
+    $getSlotMeta = {
+        param([string]$SlotModel)
+        if ([string]::IsNullOrWhiteSpace($SlotModel) -or $null -eq $script:ProfileConfig) { return $null }
+        if (-not $script:ProfileConfig.PSObject.Properties['modelCatalog'] -or $null -eq $script:ProfileConfig.modelCatalog) { return $null }
+        return $script:ProfileConfig.modelCatalog.$SlotModel
+    }
+    $isOpencodePaidSlot = {
+        param([string]$SlotModel)
+        $slotMetaValue = & $getSlotMeta $SlotModel
+        if ($null -eq $slotMetaValue) { return $false }
+        return ([string]$slotMetaValue.cost -eq 'paid' -and [string]$slotMetaValue.principal -eq 'opencode-go')
+    }
+    $isOpencodeFreeSlot = {
+        param([string]$SlotModel)
+        $slotMetaValue = & $getSlotMeta $SlotModel
+        if ($null -eq $slotMetaValue) { return $false }
+        return ([string]$slotMetaValue.cost -eq 'free')
+    }
+    $isPaidQuotaLikeCooldown = {
+        param($SkipInfo)
+        if ($null -eq $SkipInfo) { return $false }
+        if (-not (& $isOpencodePaidSlot ([string]$SkipInfo.Model))) { return $false }
+        if ([string]$SkipInfo.Kind -notin @('model-cooldown', 'principal-cooldown')) { return $false }
+        $skipReasonText = ([string]$SkipInfo.Reason).Trim().ToLowerInvariant()
+        if ($skipReasonText -in @('quota', 'billing')) { return $true }
+        if (([string]$SkipInfo.Source).Trim().ToLowerInvariant() -eq 'operator') { return $true }
+        return (-not [string]::IsNullOrWhiteSpace([string]$SkipInfo.Operator))
+    }
+    $isImplFreeBlockedForPaidQuota = {
+        param([string]$CheckStage, [string]$TeamId, [string]$SlotModel, [bool]$PaidQuota, [bool]$ForceFree)
+        if ($CheckStage -ne 'impl' -or -not $PaidQuota -or $ForceFree) { return $false }
+        if ($TeamId -ne 'opencode') { return $false }
+        return (& $isOpencodeFreeSlot $SlotModel)
+    }
     $config = $StageConfig[$Stage]
     $logRel = $config.LogFile
     $quotaPreempted = $null
     $script:StageTeamReassignments = @()
     $stagePacketPath = $null
     $stageTeamPlanContext = $null
+    # CFG140(P2/R6): -ForceFreeModel·preferCost:free 실행은 무료 슬롯만 쓰는 정책이지 팀 안 폴백이 아니다.
+    $implForceFreeActive = [bool]$script:ForceFreeModel
+    if (-not $implForceFreeActive -and $script:ProfileConfig -and $script:ProfileConfig.PSObject.Properties['preferCost'] -and [string]$script:ProfileConfig.preferCost -eq 'free') { $implForceFreeActive = $true }
 
     # CFG139 P3: 단계 시작 직전 P1으로 팀 배정을 확정한다. 외부 텔레메트리 갱신은 실제 실행 때만.
     try {
@@ -2235,6 +2274,24 @@ function Dispatch-Stage {
 
     $models = Resolve-ModelChain -Config $config -Stage $Stage
     if ($models.Count -eq 0) {
+        # CFG140(P2/R2): 유료 쿨다운(quota·billing·operator)으로 남은 후보가 무료뿐이거나 0개이면
+        # 빈 체인 종료보다 팀 교체 판정을 먼저 한다(본 루프에서 처리).
+        $prePaidQuotaCooldown = $false
+        if ($Stage -eq 'impl' -and -not $implForceFreeActive) {
+            $preTeam = ''
+            if ($config.ContainsKey('Team')) { $preTeam = ([string]$config.Team).Trim().ToLowerInvariant() }
+            if ($preTeam -eq 'opencode') {
+                $preSkippedSlots = @()
+                $preSkippedProp = $models.PSObject.Properties['SkippedSlots']
+                if ($null -ne $preSkippedProp -and $null -ne $preSkippedProp.Value) { $preSkippedSlots = @($preSkippedProp.Value) }
+                foreach ($preSkip in $preSkippedSlots) {
+                    if (& $isPaidQuotaLikeCooldown $preSkip) { $prePaidQuotaCooldown = $true; break }
+                }
+            }
+        }
+        if ($prePaidQuotaCooldown -and -not $DryRun) {
+            Write-Log '[impl] 유료 모델 쿨다운(쿼터·과금) — 빈 체인 종료 대신 팀 전환을 먼저 계산합니다' WARN
+        } else {
         $quotaExhausted = $false
         $blockedPrincipalsList = @()
         # qa/integration의 ModelChain은 Resolve-ProfileChain/Resolve-StageProfileSlots가 정적으로
@@ -2289,6 +2346,7 @@ function Dispatch-Stage {
         $failureReason = '모델 체인이 비어 있음 — 단계 구성 오류'
         Write-Log "❌ [$Stage] $failureReason" ERROR
         return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $null; QuotaPreempted = $quotaPreempted }
+        }
     }
 
     if ($DryRun) {
@@ -2533,16 +2591,73 @@ function Dispatch-Stage {
     $stageQuotaOutcomeSeen = $false
     $stageNonQuotaFailureSeen = $false
     $stageTeamOutOverrides = @{}
+    $implModelFallback = $null
     $stageSwitchLoop = $true
     while ($stageSwitchLoop) {
     $models = Resolve-ModelChain -Config $config -Stage $Stage
     $modelIndex = 0
+    $paidQuotaSeen = $false
+    $paidUnavailableSeen = $false
+    $paidCooldownSeen = $false
+    $paidApiKeyExpiredSeen = $false
+    $implFailedModelList = @()
+    $pendingImplLedgerRecord = $null
+    $currentTeamId = ''
+    if ($config.ContainsKey('Team')) { $currentTeamId = ([string]$config.Team).Trim().ToLowerInvariant() }
+    $iterationSkippedSlots = @()
+    $skippedProp = $models.PSObject.Properties['SkippedSlots']
+    if ($null -ne $skippedProp -and $null -ne $skippedProp.Value) { $iterationSkippedSlots = @($skippedProp.Value) }
+    if ($Stage -eq 'impl') {
+        foreach ($skipInfo in $iterationSkippedSlots) {
+            $skipModel = [string]$skipInfo.Model
+            if (& $isOpencodePaidSlot $skipModel) {
+                if ($implFailedModelList -notcontains $skipModel) { $implFailedModelList += $skipModel }
+                if ([string]$skipInfo.Kind -in @('model-cooldown', 'principal-cooldown')) { $paidCooldownSeen = $true }
+                if (& $isPaidQuotaLikeCooldown $skipInfo) { $paidQuotaSeen = $true }
+            }
+        }
+    }
+    $skipAllModelsForImplTeamSwitch = $false
+    if ($Stage -eq 'impl' -and -not $implForceFreeActive -and $currentTeamId -eq 'opencode' -and $paidQuotaSeen) {
+        $stageQuotaOutcomeSeen = $true
+        $remainingExecutablePaid = $false
+        foreach ($candidateModel in @($models)) {
+            if (& $isOpencodePaidSlot ([string]$candidateModel)) { $remainingExecutablePaid = $true; break }
+        }
+        if (-not $remainingExecutablePaid) { $skipAllModelsForImplTeamSwitch = $true }
+    }
     if ($models.Count -eq 0) {
         $outcome = 'quota'
         $stageQuotaOutcomeSeen = $true
+    } elseif ($skipAllModelsForImplTeamSwitch) {
+        $outcome = 'quota'
+        $stageQuotaOutcomeSeen = $true
+        $modelIndex = $models.Count
+        Write-Log '[impl] 유료 모델 쿨다운(쿼터·과금) — 실행 후보가 무료뿐이므로 무료 실행 없이 팀 전환을 계산합니다' WARN
     }
     while ($modelIndex -lt $models.Count) {
-        $model = $models[$modelIndex]
+        $candidate = $models[$modelIndex]
+        # CFG140(P2): 유료 슬롯이 쿼터·과금으로 실패했으면 같은 라우트의 무료 슬롯으로 내려가지 않는다.
+        if (& $isImplFreeBlockedForPaidQuota $Stage $currentTeamId ([string]$candidate) $paidQuotaSeen $implForceFreeActive) {
+            Write-Log "[impl] 유료 쿼터·과금 실패 — 같은 팀 무료 슬롯($candidate)은 실행하지 않고 팀 전환 계산으로 넘깁니다" WARN
+            if ($null -eq $outcome) { $outcome = 'quota'; $stageQuotaOutcomeSeen = $true }
+            $modelIndex++
+            continue
+        }
+        $model = $candidate
+        $isOpencodeFreeModel = ($Stage -eq 'impl' -and (& $isOpencodeFreeSlot ([string]$model)))
+        if ($isOpencodeFreeModel -and -not $implForceFreeActive -and $currentTeamId -eq 'opencode' -and $null -eq $implModelFallback -and @($implFailedModelList).Count -gt 0) {
+            $fallbackReason = 'other'
+            if ($paidApiKeyExpiredSeen) { $fallbackReason = 'api_key_expired' }
+            elseif ($paidUnavailableSeen) { $fallbackReason = 'unavailable' }
+            elseif ($paidCooldownSeen) { $fallbackReason = 'cooldown' }
+            $implModelFallback = [ordered]@{
+                reason = $fallbackReason
+                failedModels = @($implFailedModelList | ForEach-Object { [string]$_ })
+                usedModel = $null
+            }
+            Write-Log ("⚠️ [impl] 유료 모델 사용 불가({0}) — 같은 팀 무료 모델로 계속: {1} (실패·제외 모델: {2})" -f $fallbackReason, $model, (@($implFailedModelList) -join ', ')) WARN
+        }
         $pollutionSameModel = 0
         $slot = Resolve-SlotAdapter -config $config -Stage $Stage -ModelIndex $modelIndex -Model $model -RepoRoot $RepoRoot
         if ($slot.Next) {
@@ -2675,9 +2790,35 @@ function Dispatch-Stage {
             }
             break
         }
-        if ($outcome -eq 'ok') { break }
-        if ($outcome -in @('quota', 'billing')) { $stageQuotaOutcomeSeen = $true }
-        else { $stageNonQuotaFailureSeen = $true }
+        if ($outcome -eq 'ok') {
+            if ($Stage -eq 'impl' -and $null -ne $implModelFallback -and $null -eq $implModelFallback['usedModel']) {
+                if (& $isOpencodeFreeSlot ([string]$model)) { $implModelFallback['usedModel'] = [string]$model }
+            }
+            break
+        }
+        $isImplPaidSlot = ($Stage -eq 'impl' -and (& $isOpencodePaidSlot ([string]$model)))
+        $isImplFreeSlot = ($Stage -eq 'impl' -and (& $isOpencodeFreeSlot ([string]$model)))
+        if ($Stage -eq 'impl' -and $implFailedModelList -notcontains [string]$model) { $implFailedModelList += [string]$model }
+        if ($isImplPaidSlot -and $outcome -in @('quota', 'billing')) { $paidQuotaSeen = $true }
+        if ($isImplPaidSlot -and $outcome -eq 'unavailable') {
+            $paidUnavailableSeen = $true
+            if (-not $paidApiKeyExpiredSeen -and $attemptLog) {
+                try {
+                    $attemptLogAbs = Resolve-RepoPath $attemptLog
+                    if (Test-Path -LiteralPath $attemptLogAbs) {
+                        $attemptLogText = Get-Content -LiteralPath $attemptLogAbs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                        if ($attemptLogText -match 'API key has expired') { $paidApiKeyExpiredSeen = $true }
+                    }
+                } catch { }
+            }
+        }
+        if ($outcome -in @('quota', 'billing')) {
+            # CFG140(P2): 무료 슬롯의 쿼터·과금 실패만으로 팀 교체(agy 등)를 시도하지 않는다.
+            if (-not $isImplFreeSlot) { $stageQuotaOutcomeSeen = $true }
+        } elseif ($Stage -ne 'impl' -or $currentTeamId -ne 'opencode' -or $outcome -ne 'unavailable') {
+            # CFG140(R8): 쿼터·과금·unavailable 조합만 팀 교체를 허용한다(noop·hang 등이 섞이면 중단).
+            $stageNonQuotaFailureSeen = $true
+        }
         if ($outcome -eq 'pollution_restored') {
             # CFG097: 같은 모델 재시도(2회)를 소진했거나 사람 개입 상한(3회)에 도달했다.
             # pollution_restored는 결정론적 실패가 아니므로 원장 1회 상한으로 영구 블록되지 않는다.
@@ -2701,14 +2842,32 @@ function Dispatch-Stage {
         $previousAttemptModel = $model
         $fClass = Get-FailureClass -Outcome $outcome
         $quotaSwitchable = ($outcome -in @('quota', 'billing') -and $teamSwitchCount -lt 3)
-        $ledgerClass = if ($quotaSwitchable) { 'transient' } else { $fClass }
-        $sig = Get-FailureSignature -FailureClass $ledgerClass -Adapter $config.Adapter -Reason $reason
-        if ($quotaSwitchable) {
+        $sigForRecord = Get-FailureSignature -FailureClass $fClass -Adapter $config.Adapter -Reason $reason
+        # CFG139 R1 + CFG140 R1: impl의 unavailable·quota·billing 실패는 이번 호출에서 이어 갈 슬롯이나
+        # 팀이 남아 있으면 원장에 적재하지 않고 연속 서명 횟수도 올리지 않는다. 마지막 실패만 적재한다.
+        $skipLedgerForImplDestination = $false
+        $nextExecutableModelExists = $false
+        if ($Stage -eq 'impl' -and $outcome -in @('unavailable', 'quota', 'billing')) {
+            for ($lookAhead = $modelIndex + 1; $lookAhead -lt $models.Count; $lookAhead++) {
+                $nextCandidate = [string]$models[$lookAhead]
+                if (& $isImplFreeBlockedForPaidQuota $Stage $currentTeamId $nextCandidate $paidQuotaSeen $implForceFreeActive) { continue }
+                $nextExecutableModelExists = $true
+                break
+            }
+            $teamSwitchPossibleNow = ($stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3)
+            if ($nextExecutableModelExists -or $teamSwitchPossibleNow) { $skipLedgerForImplDestination = $true }
+            if ($skipLedgerForImplDestination -and -not $nextExecutableModelExists) {
+                $pendingImplLedgerRecord = @{ Signature = $sigForRecord; FailureClass = $fClass }
+            }
+        }
+        if ($skipLedgerForImplDestination -or ($Stage -ne 'impl' -and $quotaSwitchable)) {
             # CFG139 R1: 팀 전환이 가능한 쿼터·과금 실패는 원장 시도 상한에 적재하지 않는다.
             # (같은 팀의 모든 슬롯을 시도하고 팀 전환으로 이어 간다.)
             $lastDeterministicSig = $null
             $consecutiveDeterministicCount = 0
         } else {
+            $ledgerClass = $fClass
+            $sig = $sigForRecord
             $rec = Record-StageAttempt -Stage $Stage -Signature $sig -FailureClass $ledgerClass
 
             # CFG024 §6-4: 동일 결정적 실패 서명 2회 연속 시 전역 실패 판정(체인 중단). 로컬 상태 3개를
@@ -2771,6 +2930,8 @@ function Dispatch-Stage {
                         $stageQuotaOutcomeSeen = $false
                         $stageNonQuotaFailureSeen = $false
                         $previousAttemptModel = $null
+                        $implModelFallback = $null
+                        $pendingImplLedgerRecord = $null
                         $switchApplied = $true
                     }
                 } elseif ($null -ne $switchStagePlan -and $switchStagePlan.Action -eq 'skip' -and $Stage -eq 'qa') {
@@ -2788,6 +2949,9 @@ function Dispatch-Stage {
             if ($switchApplied) { continue }
         }
     }
+    if ($outcome -ne 'ok' -and $null -ne $pendingImplLedgerRecord) {
+        $null = Record-StageAttempt -Stage $Stage -Signature $pendingImplLedgerRecord.Signature -FailureClass $pendingImplLedgerRecord.FailureClass
+    }
     break
     }
 
@@ -2799,7 +2963,7 @@ function Dispatch-Stage {
         }
     }
 
-    $failure = Complete-StageFailure -Stage $Stage -Cycle $cycle -Outcome $outcome -AttemptFailures $attemptFailures -Before $before -Model $model -LogRel $logRel -qaDispatchedAt $qaDispatchedAt
+    $failure = Complete-StageFailure -Stage $Stage -Cycle $cycle -Outcome $outcome -AttemptFailures $attemptFailures -Before $before -Model $model -LogRel $logRel -qaDispatchedAt $qaDispatchedAt -ImplModelFallback $implModelFallback
     if ($null -ne $failure) {
         if ($failure -is [System.Collections.IDictionary]) {
             if ($null -ne $quotaPreempted) { $failure['QuotaPreempted'] = $quotaPreempted }
@@ -2809,7 +2973,7 @@ function Dispatch-Stage {
         }
         return $failure
     }
-    $exitFailure = Complete-StageExitFailure -Stage $Stage -Cycle $cycle -Exit $exit -LogRel $logRel -Model $model -qaDispatchedAt $qaDispatchedAt
+    $exitFailure = Complete-StageExitFailure -Stage $Stage -Cycle $cycle -Exit $exit -LogRel $logRel -Model $model -qaDispatchedAt $qaDispatchedAt -ImplModelFallback $implModelFallback
     if ($null -ne $exitFailure) {
         if ($exitFailure -is [System.Collections.IDictionary]) {
             if ($null -ne $quotaPreempted) { $exitFailure['QuotaPreempted'] = $quotaPreempted }
@@ -2831,7 +2995,7 @@ function Dispatch-Stage {
         $failReason = $verifyResult.FailureReason
         if ($verifyResult.Retried) { $failReason = "$failReason (auto-retry also failed)" }
         Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $failReason -Model $model
-        Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter -Team ([string]$config.Team)
+        Record-ChainRuntime -Stage $Stage -Model $model -Status 'failed' -Reason $failReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $implModelFallback
         return @{ Success = $false; FailureReason = $failReason; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; VerifyPassed = $false; IntegrationVerdict = $null; QuotaPreempted = $quotaPreempted; Warnings = @($stageWarnings) }
     }
 
@@ -2896,7 +3060,7 @@ function Dispatch-Stage {
         Write-Log '✅ [integration] 검증 성공 — 완료 정리 허용 (⑤ 체크·router DONE·아카이브·완료 커밋 가능)' INFO
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
-    Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter -Team ([string]$config.Team)
+    Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $implModelFallback
     if ($Stage -eq 'integration') {
         try {
             $finalPendingPath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
@@ -3814,6 +3978,37 @@ function Invoke-DispatchChain {
     param(
         [Parameter(Mandatory=$true)][pscustomobject]$Plan
     )
+    # CFG140(R3): implModelFallback 복원·완료/중단 안내. 호출자 환경 최소 mock에서도 동작하도록 지역 스크립트블록으로 둔다.
+    $getRuntimeImplFallback = {
+        $implFallbackValue = $null
+        try {
+            $rtValue = Read-ChainRuntime
+            if ($null -ne $rtValue -and $null -ne $rtValue.stages -and $null -ne $rtValue.stages.impl) {
+                $implEntryValue = $rtValue.stages.impl
+                if ($implEntryValue -is [System.Collections.IDictionary]) {
+                    if ($implEntryValue.Contains('implModelFallback')) { $implFallbackValue = $implEntryValue['implModelFallback'] }
+                } elseif (@($implEntryValue.PSObject.Properties.Name) -contains 'implModelFallback') {
+                    $implFallbackValue = $implEntryValue.implModelFallback
+                }
+            }
+        } catch { $implFallbackValue = $null }
+        return $implFallbackValue
+    }
+    $writeImplFallbackNotice = {
+        param($FallbackValue)
+        if ($null -eq $FallbackValue) { return }
+        $usedModelText = ''
+        if ($FallbackValue -is [System.Collections.IDictionary]) {
+            if ($FallbackValue.Contains('usedModel')) { $usedModelText = [string]$FallbackValue['usedModel'] }
+        } else {
+            try { if ($FallbackValue.PSObject.Properties['usedModel']) { $usedModelText = [string]$FallbackValue.usedModel } } catch { }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($usedModelText)) {
+            Write-Log "유료 모델 사용 불가로 무료 모델($usedModelText)이 구현함 — 키·모델 상태 확인 필요" WARN
+        } else {
+            Write-Log '유료·무료 모델이 모두 실패함 — 키·모델 상태 확인 필요' WARN
+        }
+    }
 
     # 계획 단계가 표현한 상태 변경은 여기서만 실행한다. 계획 자체는 파일·프로세스 상태를 바꾸지 않는다.
     if ($Plan.EarlyExit) {
@@ -3885,17 +4080,20 @@ function Invoke-DispatchChain {
 
     $checkPipelinePacket = $Plan.CheckPipelinePacket
     $DryRun = $Plan.DryRun
+    $chainImplModelFallback = $null
 
     if ($Plan.Chain) {
         Write-Log "📋 자동 연쇄 모드 시작 (TaskId: $($Plan.TaskId)): 패킷 첫 미완료 단계부터 수렴" INFO
         $chainPipelineBefore = Get-PacketPipelineStatus -PacketPath $checkPipelinePacket
         $chainEffectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
+        if ($chainEffectiveStage -in @('qa','integration')) { $chainImplModelFallback = & $getRuntimeImplFallback }
         $stagesToCheck = if ($chainEffectiveStage) { @($chainEffectiveStage) } else { @('impl','qa','integration') }
+        try {
         $liveActivity = Test-LiveStageActivity -StagesToCheck $stagesToCheck
         if ($liveActivity) {
             Write-Log "⛔ 자동 연쇄/재개 중단 — 살아 있는 단계 실행이 있어 재개하지 않습니다: $liveActivity" ERROR
             Write-Log '살아 있는 lease·락·승인 대기를 보존한 채 종료합니다. 실행이 끝난 뒤 다시 재개하세요.' ERROR
-            Write-ChainSummary -State 'blocked' -Stages @() -Warnings @("살아 있는 실행으로 인한 재개 보류 — $liveActivity") -StartedAt (Get-Date) -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore (Get-TreeState) -TreeAfter (Get-TreeState) -QaVerdict @{ verdict = $null; fresh = $false } -TeamReassignments @($Plan.TeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+            Write-ChainSummary -State 'blocked' -Stages @() -Warnings @("살아 있는 실행으로 인한 재개 보류 — $liveActivity") -StartedAt (Get-Date) -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore (Get-TreeState) -TreeAfter (Get-TreeState) -QaVerdict @{ verdict = $null; fresh = $false } -TeamReassignments @($Plan.TeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
             return 1
         }
         $chainStartedAt = Get-Date
@@ -3925,7 +4123,7 @@ function Invoke-DispatchChain {
             }
         }
         if ($effectiveIndex -lt 0) {
-            Write-ChainSummary -State 'completed' -Stages @() -Warnings @('packet has no incomplete executable stage') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter $chainTreeBefore -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+            Write-ChainSummary -State 'completed' -Stages @() -Warnings @('packet has no incomplete executable stage') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter $chainTreeBefore -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
             Write-Log '✅ 패킷에 미완료 실행 단계가 없습니다 — 재디스패치 없이 종료' SUCCESS
             if (Get-Command Remove-ImplPrestage -ErrorAction SilentlyContinue) { Remove-ImplPrestage -TaskId $TaskId }
             return 0
@@ -3940,7 +4138,7 @@ function Invoke-DispatchChain {
                     if ($DryRun) { return 1 }
                     $fpExtra = [pscustomobject]@{ reason = 'final-pending'; teamStates = $preLoopCtx.States }
                     $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir -Extra $fpExtra
-                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                     Write-Log '⏸️ [final_pending] 최종 담당 팀이 없어 최종 대기 상태로 종료합니다 — 회복된 팀이 생기면 같은 작업을 다시 실행하세요.' WARN
                     return 1
                 }
@@ -3973,7 +4171,7 @@ function Invoke-DispatchChain {
                 Write-Log "❌ [preflight] $preflightReason" ERROR
                 Write-FailureMarker -Stage $effectiveStage -Reason $preflightReason
                 try { [System.Console]::Beep() } catch { }
-                Write-ChainSummary -State 'failed' -Stages @() -Warnings $preflightWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -Reason $preflightReason -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'failed' -Stages @() -Warnings $preflightWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -Reason $preflightReason -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                 return 1
             }
             Write-Log "✅ [preflight] 프리플라이트 verify 통과 — 체인 진행" SUCCESS
@@ -3997,7 +4195,7 @@ function Invoke-DispatchChain {
                     if ($DryRun) { return 1 }
                     $fpExtraLoop = [pscustomobject]@{ reason = 'final-pending'; teamStates = $stageLoopCtx.States }
                     $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir -Extra $fpExtraLoop
-                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기 — 최종 담당 팀 없음(final_pending)') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                     Write-Log '⏸️ [final_pending] 최종 담당 팀이 없어 최종 대기 상태로 종료합니다 — 회복된 팀이 생기면 같은 작업을 다시 실행하세요.' WARN
                     return 1
                 }
@@ -4005,7 +4203,7 @@ function Invoke-DispatchChain {
                     $stageStopMsg = "팀 배정 중단(${stage}): $($stageLoopPlan.Reason)"
                     Write-Log "⛔ $stageStopMsg" ERROR
                     Write-FailureMarker -Stage $stage -Reason $stageStopMsg
-                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($stageStopMsg) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($stageStopMsg) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                     return 1
                 }
                 if (-not $DryRun -and $stage -eq 'qa' -and $null -ne $stageLoopPlan -and $stageLoopPlan.Action -eq 'skip' -and $stageLoopPlan.Reason -ne 'completed') {
@@ -4040,7 +4238,7 @@ function Invoke-DispatchChain {
                         'model-profiles.local.json의 roles 항목을 편집해 쿼터가 남은 프로필로 재배정'
                     )
                     try { [System.Console]::Beep(1000, 2000); [System.Console]::Beep(800, 2000) } catch { }
-                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($adjReason) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @($adjReason) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                     return 1
                 }
             }
@@ -4071,7 +4269,7 @@ function Invoke-DispatchChain {
                 }
                 if ($stage -eq 'integration' -and -not $DryRun -and -not $loopGateSkipValid -and ($partialSkip -or -not (Test-QaVerdict -QaDispatchedAt $null))) {
                     Write-FailureMarker -Stage 'integration' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                    Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                     return 1
                 }
             }
@@ -4085,9 +4283,13 @@ function Invoke-DispatchChain {
                 }
             }
             $result = Invoke-StageWithLock -Stage $stage -PromptOverride '' -CheckPipelineBefore ($stage -eq 'impl') -CheckPipelinePacket $checkPipelinePacket
+            if ($stage -eq 'impl' -and -not $DryRun) {
+                # CFG140(R3): 새 구현 결과로 덮는다(폴백 없이 성공하면 null).
+                $chainImplModelFallback = & $getRuntimeImplFallback
+            }
             if ($result.FinalPending -and -not $DryRun) {
                 $null = Write-FinalPendingArtifact -TaskId $TaskId -LogDir $LogDir
-                Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'final_pending' -Stages $chainStages -Warnings @('최종 대기') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                 return 1
             }
             if (-not $DryRun -and $stage -eq 'integration' -and $result -and $result.Success) {
@@ -4164,7 +4366,7 @@ function Invoke-DispatchChain {
                         }
                     } catch { }
                 }
-                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State $chainState -Stages $chainStages -Warnings $chainWarnings -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                 Write-Log "❌ [$stage] 파이프라인 중단 (상태: $chainState, 로그: $($StageConfig[$stage].LogFile))" ERROR
                 return 1
             }
@@ -4179,7 +4381,7 @@ function Invoke-DispatchChain {
                 } catch { }
                 if ($actualQaVerdict) { $chainQaVerdict = $actualQaVerdict }
                 Write-FailureMarker -Stage 'qa' -Reason 'QA verdict 미통과 — ⑤ 진행 중단'
-                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+                Write-ChainSummary -State 'blocked' -Stages $chainStages -Warnings @('QA verdict 미통과 — ⑤ 진행 중단') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
                 return 1
             }
             if ($stage -eq 'qa') {
@@ -4200,7 +4402,7 @@ function Invoke-DispatchChain {
             if ($stage -eq 'qa' -and -not $DryRun -and $result.CycleId) { Resolve-ApprovalRecords -Stage 'qa' -ResolvingCycle $result.CycleId }
             Start-Sleep -Seconds 2
         }
-        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @($chainStageWarnings) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) | Out-Null
+        Write-ChainSummary -State 'completed' -Stages $chainStages -Warnings @($chainStageWarnings) -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter (Get-PacketPipelineStatus $checkPipelinePacket) -TreeBefore $chainTreeBefore -TreeAfter (Get-TreeState) -QaVerdict $chainQaVerdict -IntegrationVerdict $chainIntegrationVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
         Write-Log "🎉 파이프라인 완료 — impl/qa/integration 로그는 $LogDir 참조" SUCCESS
         # CFG105 Done When 2: integration 성공 종료 후 DONE 패킷이 packets/에 남았는지 관찰 경고(비차단).
         if (Get-Command Write-PostChainArchiveWarning -ErrorAction SilentlyContinue) {
@@ -4208,6 +4410,9 @@ function Invoke-DispatchChain {
         }
         if (Get-Command Remove-ImplPrestage -ErrorAction SilentlyContinue) { Remove-ImplPrestage -TaskId $TaskId }
         return 0
+        } finally {
+            & $writeImplFallbackNotice $chainImplModelFallback
+        }
     } else {
         $singleStage = $Plan.Stage
         if (-not $singleStage) { Write-Log "오류: -Stage 또는 -Chain 옵션이 필요합니다." ERROR; return 1 }

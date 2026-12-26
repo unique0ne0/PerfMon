@@ -5,7 +5,6 @@
     "opencode-go/glm-5.3-flash":       { "family": "glm",      "principal": "opencode-go",   "tierUsd": 60,  "cost": "paid" },
     "opencode-go/mimo-v2.6-flash":     { "family": "mimo",     "principal": "opencode-go",   "tierUsd": 60,  "cost": "paid" },
     "opencode/deepseek-v4.1-flash-free": { "family": "deepseek", "principal": "opencode-free", "cost": "free" },
-    "opencode/glm-5.3-flash-free":     { "family": "glm",      "principal": "opencode-free", "cost": "free" },
     "opencode/big-pickle":             { "family": "unknown",  "principal": "opencode-free", "cost": "free" },
     "google/gemini-4-helium":          { "family": "gemini",   "principal": "gemini",        "cost": "paid", "adapter": "antigravity", "invokeModel": "gemini-helium-medium" },
     "google/gemini-4-hydrogen":        { "family": "gemini",   "principal": "gemini",        "cost": "paid", "adapter": "antigravity", "invokeModel": "gemini-4-hydrogen-medium" },
@@ -48,9 +47,9 @@
     "gemini-integration-hydrogen": { "adapter": "antigravity", "family": "gemini", "model": "gemini-4-hydrogen-medium", "fallbackProfiles": [] }
   },
   "routes": {
-    "claude-planned":      ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash"],
-    "independent-planned": ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash"],
-    "free-implementation": ["opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free", "opencode/big-pickle"],
+    "claude-planned":      ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash", "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
+    "independent-planned": ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash", "opencode-go/mimo-v2.6-flash", "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
+    "free-implementation": ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
     "gemini-planned":      ["opencode/big-pickle"],
     "gemini-implementation": ["google/gemini-4-helium", "google/gemini-4-hydrogen"],
     "codex-implementation":  ["openai/gpt-6.1-terra"]

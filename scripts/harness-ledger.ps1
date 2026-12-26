@@ -105,7 +105,7 @@ function Reset-ChainRuntime {
 
 
 function Record-ChainRuntime {
-    param([string]$Stage, [string]$Model, [string]$Status, [string]$Reason, [string]$ProfileName, [string]$Adapter, [string]$Team, [string[]]$ContributingTeams)
+    param([string]$Stage, [string]$Model, [string]$Status, [string]$Reason, [string]$ProfileName, [string]$Adapter, [string]$Team, [string[]]$ContributingTeams, [object]$ImplModelFallback = $null)
     # PowerShell 변수명은 대소문자를 구분하지 않는다 — 아래 `$adapter = ''` 초기화가 파라미터
     # `$Adapter`를 그대로 덮어쓰므로, 폴백에 쓰기 전에 다른 이름으로 값을 보존한다.
     $adapterHint = [string]$Adapter
@@ -164,6 +164,10 @@ function Record-ChainRuntime {
         reason = $Reason
         recordedAt = [datetime]::UtcNow.ToString('o')
         contributingTeams = @($allContributingTeams)
+    }
+    if ($Stage -eq 'impl') {
+        # CFG140(R3): 팀 안 유료→무료 모델 교체 내역. 구현을 다시 실행하면 새 결과로 덮는다(null 포함).
+        $entry | Add-Member -NotePropertyName 'implModelFallback' -NotePropertyValue $ImplModelFallback -Force
     }
     $runtime.stages | Add-Member -NotePropertyName $Stage -NotePropertyValue $entry -Force
     Write-ChainRuntime -Runtime $runtime
@@ -411,7 +415,9 @@ function Write-ChainSummary {
         # CFG121: reason(선택) — 프리플라이트 verify 실패 등 단계 시작 전 중단 사유 문자열.
         # localOverrides(추가 필드, 없으면 빈 배열) — model-profiles.local.json 오버레이 적용 내역.
         [string]$Reason,
-        [string[]]$LocalOverrides
+        [string[]]$LocalOverrides,
+        # CFG140(R3/P3): 팀 안 유료→무료 모델 교체 내역(선택, 기본 $null). 해당 없으면 null.
+        [object]$ImplModelFallback = $null
     )
     $summaryPath = Resolve-RepoPath "$LogDir/$TaskId-chain-summary.json"
     $parent = Split-Path -Parent $summaryPath
@@ -433,6 +439,7 @@ function Write-ChainSummary {
         localOverrides = @($LocalOverrides)
         runtimeRoleBinding = $script:RuntimeRoleBinding
         teamReassignments = @($TeamReassignments)
+        implModelFallback = $ImplModelFallback
         logDirectory = $LogDir
     }
     if (-not [string]::IsNullOrWhiteSpace($Reason)) { $value.reason = [string]$Reason }

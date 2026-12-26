@@ -83,6 +83,7 @@ function Resolve-ModelChain {
         Write-Log "[$Stage] 1번 모델 override: $picked (폴백: $($rest -join ' → '))" INFO
     }
 
+    $skippedSlots = @()
     if ($Stage -eq 'impl' -and $script:ProviderHealthPath) {
         $health = Read-ProviderHealth -Path $script:ProviderHealthPath
         $filtered = @()
@@ -95,6 +96,14 @@ function Resolve-ModelChain {
                     Write-Log "provider health nextProbeAt is unreadable for $m; ignoring the corrupt cooldown entry" WARN
                 } elseif ($nextProbe.ToUniversalTime() -gt [datetime]::UtcNow) {
                     Write-Log "[$Stage] preflight skip: $m (cooldown until $($nextProbe.ToUniversalTime().ToString('o')))" INFO
+                    $skippedSlots += [pscustomobject]@{
+                        Model = [string]$m
+                        Kind = 'model-cooldown'
+                        Reason = [string]$mEntry.reason
+                        Source = [string]$mEntry.source
+                        Operator = [string]$mEntry.operator
+                        Principal = ''
+                    }
                     continue
                 }
             }
@@ -108,6 +117,14 @@ function Resolve-ModelChain {
                     [datetime]$pProbe = [datetime]::MinValue
                     if ([datetime]::TryParse([string]$pEntry.nextProbeAt, [ref]$pProbe) -and $pProbe.ToUniversalTime() -gt [datetime]::UtcNow) {
                         Write-Log "[$Stage] preflight skip: $m (principal $principal cooldown until $($pProbe.ToUniversalTime().ToString('o')))" INFO
+                        $skippedSlots += [pscustomobject]@{
+                            Model = [string]$m
+                            Kind = 'principal-cooldown'
+                            Reason = [string]$pEntry.reason
+                            Source = [string]$pEntry.source
+                            Operator = [string]$pEntry.operator
+                            Principal = [string]$principal
+                        }
                         continue
                     }
                 }
@@ -117,6 +134,14 @@ function Resolve-ModelChain {
                     $rateCount = Get-CallRateCount -State $health -Principal $principal -WindowMinutes 60
                     if ($rateCount -ge [int]$rateCap) {
                         Write-Log "[$Stage] preflight skip: $m (principal $principal rate limit: $rateCount/$rateCap calls in last 60m)" INFO
+                        $skippedSlots += [pscustomobject]@{
+                            Model = [string]$m
+                            Kind = 'rate-limit'
+                            Reason = 'rate-limit'
+                            Source = ''
+                            Operator = ''
+                            Principal = [string]$principal
+                        }
                         continue
                     }
                 }
@@ -171,6 +196,8 @@ function Resolve-ModelChain {
 
     # Preserve a one-slot chain for stages without ModelFallback. PowerShell unwraps a
     # one-item array on normal return, turning @($null) into $null for the caller.
+    $models = @($models)
+    Add-Member -InputObject $models -NotePropertyName SkippedSlots -NotePropertyValue @($skippedSlots) -Force
     return ,$models
 }
 
