@@ -3629,12 +3629,13 @@ function Resolve-DispatchPlan {
         $implFirstSlot = [string]@($resolvedStageConfig.impl.ModelFallback)[0]
     } catch {
         if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 배정 계산 실패(원래 배정으로 진행): $($_.Exception.Message)" WARN }
-        # 팀 계산 없이 원래 배정으로 진행하므로 principal 경합을 직접 검사한다(fail-closed).
+        # 팀 계산 없이 원래 배정으로 진행하므로 역할 경합을 직접 검사한다(fail-closed).
         $fallbackPrincipals = @{}
         foreach ($st in @('impl', 'qa', 'integration')) {
-            $stModel = if ($st -eq 'impl') { [string]@($resolvedStageConfig.impl.ModelFallback)[0] } else { [string]$resolvedStageConfig.$st.Model }
-            $stCatalog = if ($stModel -and $profileConfig.modelCatalog) { $profileConfig.modelCatalog.$stModel } else { $null }
-            $fallbackPrincipals[$st] = if ($stCatalog -and $stCatalog.principal) { [string]$stCatalog.principal } else { [string]$resolvedStageConfig.$st.Adapter }
+            # 모델 카탈로그(gemini)와 어댑터(antigravity) 이름이 달라 놓치지 않도록 같은 팀 이름으로 비교한다.
+            $stTeam = [string]$resolvedStageConfig.$st.Team
+            if ([string]::IsNullOrWhiteSpace($stTeam)) { $stTeam = [string]$resolvedStageConfig.$st.Adapter }
+            $fallbackPrincipals[$st] = switch ($stTeam) { 'antigravity' { 'gemini' } 'opencode-free' { 'opencode' } default { $stTeam } }
         }
         $contentionCheck = Test-PipelineRoleContention -ImplPrincipal $fallbackPrincipals.impl -QaPrincipal $fallbackPrincipals.qa -IntegrationPrincipal $fallbackPrincipals.integration
         if ($contentionCheck.Contention) {
