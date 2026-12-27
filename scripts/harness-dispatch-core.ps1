@@ -9,22 +9,16 @@
 
 function Test-StageDispatchAllowed {
     param([string]$Stage)
-    $blockedMarker = Get-BlockedMarkerPath $Stage
-    if (Test-Path -LiteralPath $blockedMarker) {
-        $markerText = Get-Content -LiteralPath $blockedMarker -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-        return @{ Allowed = $false; Reason = "차단 마커 존재 ($markerText)" }
-    }
-    $ledger = Read-StageLedger -Stage $Stage
-    foreach ($prop in @($ledger.attempts.psobject.Properties)) {
-        $sig = $prop.Name
-        $entry = $prop.Value
-        $fClass = [string]$entry.failureClass
-        $cnt = [int]$entry.count
-        $max = if ($fClass -eq 'deterministic') { 1 } else { 3 }
-        if ($cnt -ge $max) {
-            Write-BlockedMarker -Stage $Stage -Reason "시도 한도 도달 (${sig}: ${cnt}회 / 상한 ${max}회)" -OwnerTaskId $TaskId -OwnerProcessId $PID
-            return @{ Allowed = $false; Reason = "원장 시도 한도 도달 (${sig}: ${cnt} / ${max})" }
+    # CFG141(R2/R7): 한도 판정은 공용 순수 함수(큐 사전 검사와 동일)로 읽고, 마커 본문에는
+    # 초기화 명령을 넣지 않는다. 초기화 명령은 반환 사유에만 붙인다.
+    $logDirAbs = Resolve-RepoPath $LogDir
+    $status = Get-StageLedgerLimitStatus -LogDirPath $logDirAbs -TaskId $TaskId -Stage $Stage
+    if ($status.Blocked) {
+        if ($status.Kind -eq 'ledger-limit') {
+            Write-BlockedMarker -Stage $Stage -Reason $status.MarkerReason -OwnerTaskId $TaskId -OwnerProcessId $PID
         }
+        $resetHint = Get-StageLedgerResetCommand -TaskId $TaskId -Stage $Stage
+        return @{ Allowed = $false; Reason = "$($status.Reason). 초기화: $resetHint" }
     }
     return @{ Allowed = $true }
 }
@@ -2030,7 +2024,7 @@ function Resolve-OutcomeReason {
     elseif ($Outcome -eq 'quota') { return '잔액·쿼터 부족' }
     elseif ($Outcome -eq 'billing') { return '잔액·쿼터 부족' }
     elseif ($Outcome -eq 'rate_limited') { return '사전 시간당 호출 상한 도달' }
-    elseif ($Outcome -eq 'authentication') { return '인증 실패' }
+    elseif ($Outcome -eq 'authentication') { return '로그인 만료 — 다시 로그인 필요' } # CFG141(P5): 인증 실패 사유를 구체화
     elseif ($Outcome -eq 'unavailable') { return '모델·프로바이더 사용 불가' }
     elseif ($Outcome -eq 'noop') { return '무산출 조기 실패' }
     elseif ($Outcome -eq 'argument_too_long') { return '명령 인자 길이 초과' }
@@ -2070,7 +2064,8 @@ function Complete-StageFailure {
         provider_timeout = @{ Reason = 'provider print timeout'; KilledContext = $null; ShowLogTail = $true }
         quota = @{ Reason = '잔액·쿼터 부족'; KilledContext = $null; ShowLogTail = $true }
         billing = @{ Reason = '잔액·쿼터 부족'; KilledContext = $null; ShowLogTail = $true }
-        authentication = @{ Reason = '인증 실패'; KilledContext = $null; ShowLogTail = $true }
+        # CFG141(P3/P5): 로그인 만료는 같은 계정의 다른 모델·다른 팀으로 넘기지 않고 즉시 중단한다.
+        authentication = @{ Reason = '로그인 만료 — 다시 로그인 필요'; KilledContext = $null; ShowLogTail = $true; NoFallback = $true; Guidance = '`codex login`으로 다시 로그인한 뒤 같은 명령으로 재디스패치하세요. `codex login status`는 폐기된 토큰도 정상으로 표시하므로 확인 근거가 되지 않습니다.' }
         unavailable = @{ Reason = '모델·프로바이더 사용 불가'; KilledContext = $null; ShowLogTail = $false }
         noop = @{ Reason = '무산출 조기 실패'; KilledContext = $null; ShowLogTail = $false }
         # CFG138(R1): 인자 길이 초과는 프롬프트가 원인이라 모델 폴백 없이 즉시 중단한다.
@@ -2082,9 +2077,11 @@ function Complete-StageFailure {
     $chainSuffix = if ($failure.ContainsKey('NoFallback') -and $failure.NoFallback) { '폴백 없이 중단' } else { '모델 체인 전부 소진, 중단' }
     $failureMessage = "$($failure.Reason) — $chainSuffix"
     if ($Outcome -in @('quota', 'billing')) { $failureMessage += '. 프로바이더 결제 상태를 확인하세요.' }
+    if ($failure.ContainsKey('Guidance')) { $failureMessage += ". $($failure.Guidance)" }
     Write-Log "❌ [$Stage] $failureMessage$attemptSummary" ERROR
     $failureSuffix = if ($failure.ContainsKey('NoFallback') -and $failure.NoFallback) { '폴백 없이 중단' } else { '모델 체인 전부 소진' }
     $failureReason = "$($failure.Reason) — $failureSuffix$attemptSummary"
+    if ($failure.ContainsKey('Guidance')) { $failureReason += " $($failure.Guidance)" }
     if ($failure.KilledContext) {
         Write-KilledLeftover -Before $Before -Stage $Stage -Context $failure.KilledContext
     }
@@ -2094,7 +2091,8 @@ function Complete-StageFailure {
     }
     Write-StageState -Stage $Stage -Cycle $Cycle.Id -State 'failed' -ProcessId $PID -EvidencePaths @($LogRel) -Reason $failureReason -Model $Model
     Record-ChainRuntime -Stage $Stage -Model $Model -Status 'failed' -Reason $failureReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $ImplModelFallback
-    return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt }
+    # CFG141(R1): 호출부(Invoke-StageWithLock)가 원래 outcome을 보고 후처리를 건너뛸 수 있게 담는다.
+    return @{ Success = $false; FailureReason = $failureReason; QaDispatchedAt = $qaDispatchedAt; Outcome = $Outcome }
 }
 
 function Complete-StageExitFailure {
@@ -2716,7 +2714,7 @@ function Dispatch-Stage {
             # ok일 때만 돌았다 — 여기서는 복원까지 하고 재시도한다.
             if ($Stage -eq 'impl' -and $outcome -ne 'approval_required' -and $null -ne $implPrestage) {
                 $pollutionResult = Invoke-ImplPollutionRestore -TaskId $TaskId -Cycle $cycle.Id -Attempt $attemptNumber -Prestage $implPrestage -Adapter $config.Adapter -Model $model
-                if ($pollutionResult.Polluted -and $outcome -ne 'argument_too_long') {
+                if ($pollutionResult.Polluted -and $outcome -notin @('argument_too_long', 'authentication')) {
                     $outcome = 'pollution_restored'
                     $pollutionTotal++
                     $pollutionSameModel++
@@ -2840,6 +2838,13 @@ function Dispatch-Stage {
         $reason = Resolve-OutcomeReason -Outcome $outcome
         $attemptFailures += "${model}: $reason"
         $previousAttemptModel = $model
+        if ($outcome -eq 'authentication') {
+            # CFG141(P4/R4): 로그인 만료는 같은 계정의 자격증명 문제라 원장·차단 마커를 만들지 않고
+            # 팀 전환·모델 폴백 없이 단계를 즉시 끝낸다. 앞 슬롯이 남긴 보류 원장도 기록하지 않는다.
+            $stageNonQuotaFailureSeen = $true
+            $modelIndex = $models.Count
+            continue
+        }
         $fClass = Get-FailureClass -Outcome $outcome
         $quotaSwitchable = ($outcome -in @('quota', 'billing') -and $teamSwitchCount -lt 3)
         $sigForRecord = Get-FailureSignature -FailureClass $fClass -Adapter $config.Adapter -Reason $reason
@@ -2897,7 +2902,7 @@ function Dispatch-Stage {
     }
 
     # CFG139 P3: 단계 안에서 쿼터 사유로 모든 슬롯이 실패하면 그 팀을 out으로 두고 다시 계산한다(최대 3회).
-    $canTrySwitch = ($outcome -ne 'ok' -and $stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3)
+    $canTrySwitch = ($outcome -notin @('ok', 'authentication') -and $stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3)
     if ($canTrySwitch) {
         $currentTeam = if ($config.ContainsKey('Team')) { [string]$config.Team } else { '' }
         if (-not [string]::IsNullOrWhiteSpace($currentTeam)) {
@@ -2949,7 +2954,7 @@ function Dispatch-Stage {
             if ($switchApplied) { continue }
         }
     }
-    if ($outcome -ne 'ok' -and $null -ne $pendingImplLedgerRecord) {
+    if ($outcome -notin @('ok', 'authentication') -and $null -ne $pendingImplLedgerRecord) {
         $null = Record-StageAttempt -Stage $Stage -Signature $pendingImplLedgerRecord.Signature -FailureClass $pendingImplLedgerRecord.FailureClass
     }
     break
@@ -3190,7 +3195,8 @@ function Invoke-StageWithLock {
         # 성공/실패 어느 쪽이든 마커 상태를 확정한다 — 실패는 다음 실행까지 눈에 남고, 성공은 즉시 지운다.
         $result = Dispatch-Stage -Stage $Stage -PromptOverride $PromptOverride
         $cycleId = if ($result.CycleId) { [int]$result.CycleId } else { 0 }
-        if (-not $result.QaSkipped -and -not $result.FinalPending) {
+        # CFG141(R1): 로그인 만료는 원장·합성 verdict를 만들지 않는다.
+        if (-not $result.QaSkipped -and -not $result.FinalPending -and $result.Outcome -ne 'authentication') {
             Write-SyntheticQaVerdict -Stage $Stage -Result $result -CycleNumber $cycleId
             Ensure-QaLedger -Stage $Stage -Result $result
         }
@@ -4108,20 +4114,19 @@ function Invoke-DispatchChain {
         if ($Plan.PSObject.Properties['TeamReassignments'] -and $null -ne $Plan.TeamReassignments) {
             foreach ($seedReassign in @($Plan.TeamReassignments)) { if ($null -ne $seedReassign) { $chainTeamReassignments += $seedReassign } }
         }
-        $effectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
+        $pipelineEffectiveStage = Get-EffectivePipelineStage -PipelineStatus $chainPipelineBefore
+        # CFG141(R3): 첫 미완료 단계 + 앞 단계 실패 마커 되감기 계산은 큐와 공용 규칙을 쓴다.
+        # contracts 모듈을 로드하지 않고 Get-EffectivePipelineStage만 스텁하는 격리 테스트는 스텁 결과를 쓴다.
+        if (Get-Command Resolve-PipelineStartStage -ErrorAction SilentlyContinue) {
+            $effectiveStage = Resolve-PipelineStartStage -PipelineStatus $chainPipelineBefore -LogDirPath (Resolve-RepoPath $LogDir) -TaskId $TaskId
+        } else {
+            $effectiveStage = $pipelineEffectiveStage
+        }
+        if ($effectiveStage -and $effectiveStage -ne $pipelineEffectiveStage) {
+            Write-Log "⚠️ [$effectiveStage] 체크박스는 완료로 표시되었으나 실패 마커가 해소되지 않음 — 이 단계부터 재개" WARN
+        }
         $allStages = @('impl','qa','integration')
         $effectiveIndex = [array]::IndexOf($allStages, $effectiveStage)
-        foreach ($fs in $allStages) {
-            $fsIdx = [array]::IndexOf($allStages, $fs)
-            if ($effectiveIndex -ge 0 -and $fsIdx -ge $effectiveIndex) { break }
-            $failedMarkerPath = Resolve-RepoPath "$LogDir/.dispatch-failed-$TaskId-$fs"
-            if (Test-Path -LiteralPath $failedMarkerPath) {
-                Write-Log "⚠️ [$fs] 체크박스는 완료로 표시되었으나 실패 마커가 해소되지 않음 — 이 단계부터 재개" WARN
-                $effectiveStage = $fs
-                $effectiveIndex = $fsIdx
-                break
-            }
-        }
         if ($effectiveIndex -lt 0) {
             Write-ChainSummary -State 'completed' -Stages @() -Warnings @('packet has no incomplete executable stage') -StartedAt $chainStartedAt -PipelineBefore $chainPipelineBefore -PipelineAfter $chainPipelineBefore -TreeBefore $chainTreeBefore -TreeAfter $chainTreeBefore -QaVerdict $chainQaVerdict -TeamReassignments @($chainTeamReassignments) -LocalOverrides @($Plan.LocalOverrides) -ImplModelFallback $chainImplModelFallback | Out-Null
             Write-Log '✅ 패킷에 미완료 실행 단계가 없습니다 — 재디스패치 없이 종료' SUCCESS

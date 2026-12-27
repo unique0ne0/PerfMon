@@ -156,6 +156,12 @@ function Get-ChainDispositionState {
     if ([string]$result.ChainSummary.state -ne 'completed') {
         $result.Disposition = 'inconclusive'
         $result.Reason = "chain_summary_$($result.ChainSummary.state)"
+        # CFG141: 실패 요약이 있으면 최종 escalation은 로그보다 요약 사유를 우선한다.
+        $lastStage = @($result.ChainSummary.stages)[-1]
+        if ($result.ChainSummary.state -eq 'failed' -and $lastStage -and
+            [string]$lastStage.failureReason -match '^로그인 만료 — 다시 로그인 필요') {
+            $result.Reason = 'authentication'
+        }
         return [pscustomobject]$result
     }
     $qaBlockedOverridden = $false
@@ -217,8 +223,8 @@ function Get-DriverFailureReason {
         } catch { }
     }
     if (-not (Test-Path $LogPath)) { return 'driver_failed' }
-    $text = Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue
-    if ($text -match 'authentication|unauthorized|login required') { return 'authentication' }
+    $text = Get-Content -LiteralPath $LogPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($text -match 'authentication|unauthorized|login required|로그인 만료|다시 로그인 필요') { return 'authentication' }
     if ($text -match 'quota|rate limit|insufficient balance|payment required') { return 'quota' }
     if ($text -match 'unavailable|model not found|provider.*error|connection refused') { return 'provider_unavailable' }
     return 'driver_failed'

@@ -80,6 +80,88 @@ function Get-PacketPipelineStatus {
     return $result
 }
 
+# CFG141(R2): 단계 원장 한도·차단 마커 판정을 읽기 전용 순수 함수로 둔다. 디스패처의
+# Test-StageDispatchAllowed와 큐 사전 검사가 함께 쓴다 — 큐는 파일을 쓰거나 지우지 않는다.
+function Get-StageLedgerLimitStatus {
+    param([string]$LogDirPath, [string]$TaskId, [string]$Stage)
+    $result = [ordered]@{
+        Blocked = $false
+        Kind = $null
+        Reason = $null
+        MarkerReason = $null
+        Signature = $null
+        Count = 0
+        Max = 0
+    }
+    if ([string]::IsNullOrWhiteSpace($LogDirPath) -or [string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($Stage)) { return [pscustomobject]$result }
+    $markerPath = Join-Path $LogDirPath ".dispatch-blocked-$TaskId-$Stage"
+    if (Test-Path -LiteralPath $markerPath) {
+        $markerText = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        $result.Blocked = $true
+        $result.Kind = 'blocked-marker'
+        $result.Reason = "차단 마커 존재 ($markerText)"
+        return [pscustomobject]$result
+    }
+    $ledgerPath = Join-Path $LogDirPath "$TaskId-$Stage-ledger.json"
+    if (-not (Test-Path -LiteralPath $ledgerPath)) { return [pscustomobject]$result }
+    try {
+        $ledger = Get-Content -LiteralPath $ledgerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return [pscustomobject]$result
+    }
+    if ($null -eq $ledger -or $null -eq $ledger.attempts) { return [pscustomobject]$result }
+    foreach ($prop in @($ledger.attempts.psobject.Properties)) {
+        $sig = $prop.Name
+        $entry = $prop.Value
+        $fClass = [string]$entry.failureClass
+        $cnt = [int]$entry.count
+        $max = if ($fClass -eq 'deterministic') { 1 } else { 3 }
+        if ($cnt -ge $max) {
+            $result.Blocked = $true
+            $result.Kind = 'ledger-limit'
+            $result.Signature = $sig
+            $result.Count = $cnt
+            $result.Max = $max
+            $result.MarkerReason = "시도 한도 도달 (${sig}: ${cnt}회 / 상한 ${max}회)"
+            $result.Reason = "원장 시도 한도 도달 (${sig}: ${cnt} / ${max})"
+            return [pscustomobject]$result
+        }
+    }
+    return [pscustomobject]$result
+}
+
+# CFG141(P7/R7): 한도·차단 마커로 막혔을 때 안내할 초기화 명령. 마커 본문이 아니라 반환 사유·
+# 큐 검사 출력에만 붙인다(마커 본문에 넣으면 대시보드·로그에 중복 출력된다).
+function Get-StageLedgerResetCommand {
+    param([string]$TaskId, [string]$Stage)
+    return "powershell -File scripts\dispatch-with-hang-detect.ps1 -TaskId $TaskId -Stage $Stage -ResetStageLedger -ResetReason `"...`""
+}
+
+# CFG141(R3): -Chain과 큐가 같은 규칙으로 시작 단계를 구한다 — 패킷 Pipeline Status의 첫 미완료
+# 단계(②③→impl, ④→qa, ⑤→integration)를 기준으로, 그보다 앞선 단계에 해소되지 않은 실패 마커
+# (.dispatch-failed-<TaskId>-<stage>)가 있으면 가장 앞선 단계로 되감는다. 판정 불가면 $null.
+function Resolve-PipelineStartStage {
+    param([object]$PipelineStatus, [string]$LogDirPath, [string]$TaskId)
+    $allStages = @('impl', 'qa', 'integration')
+    $effectiveStage = $null
+    if ($null -ne $PipelineStatus -and $PipelineStatus.HasPipelineStatus -and $null -ne $PipelineStatus.FirstUnchecked) {
+        switch ([int]$PipelineStatus.FirstUnchecked.Index) {
+            { $_ -in @(2, 3) } { $effectiveStage = 'impl' }
+            4 { $effectiveStage = 'qa' }
+            5 { $effectiveStage = 'integration' }
+        }
+    }
+    $effectiveIndex = if ($null -ne $effectiveStage) { [array]::IndexOf($allStages, $effectiveStage) } else { -1 }
+    if (-not [string]::IsNullOrWhiteSpace($LogDirPath) -and -not [string]::IsNullOrWhiteSpace($TaskId)) {
+        for ($i = 0; $i -lt $allStages.Count; $i++) {
+            if ($effectiveIndex -ge 0 -and $i -ge $effectiveIndex) { break }
+            $markerPath = Join-Path $LogDirPath ".dispatch-failed-$TaskId-$($allStages[$i])"
+            if (Test-Path -LiteralPath $markerPath) { return $allStages[$i] }
+        }
+    }
+    return $effectiveStage
+}
+
 # CFG136(R3): 패킷의 `## Access Readiness` 섹션에서 ⑤ Integration push 허용 정책을 판정한다.
 #  - `- Auto Push: false`(또는 true)가 명시되면 그 값이 최우선이다.
 #  - 명시 필드가 없을 때만 같은 섹션의 `Approval Required:` 줄이 비어있지 않은 "없음|none|n/a|불필요"
@@ -285,6 +367,8 @@ function Get-RuntimeRoleBinding {
 
 # CFG119(BL-114): Scope 경로 표기 정규화 — 백슬래시→슬래시, 앞뒤 공백·따옴표·백틱 제거,
 # `./` 접두 제거, 끝 `/`(디렉터리 접두)와 끝 `/*`(하위 전체) 제거. 매칭 판정은 대소문자 무시.
+# CFG141(P8/R8): 끝의 `/**`·`/*` 글롭을 반복해서 떼어 디렉터리로 본다(`dir/**/*` → `dir`).
+# `**`·`*`·`/**` 단독은 저장소 전체를 뜻하므로 현행대로 두고, `/*` 단독은 현행대로 빈 문자열이 된다.
 function ConvertTo-CommitScopePath {
     param([string]$ScopePath)
     if ([string]::IsNullOrWhiteSpace($ScopePath)) { return '' }
@@ -292,7 +376,16 @@ function ConvertTo-CommitScopePath {
     $p = $p -replace '\\', '/'
     while ($p.StartsWith('./')) { $p = $p.Substring(2) }
     $p = $p.TrimEnd('/')
-    if ($p.EndsWith('/*')) { $p = $p.Substring(0, $p.Length - 2).TrimEnd('/') }
+    while ($true) {
+        if ($p.EndsWith('/**')) {
+            if ($p.Length -le 3) { break }
+            $p = $p.Substring(0, $p.Length - 3).TrimEnd('/')
+        } elseif ($p.EndsWith('/*')) {
+            $p = $p.Substring(0, $p.Length - 2).TrimEnd('/')
+        } else {
+            break
+        }
+    }
     return $p.Trim()
 }
 

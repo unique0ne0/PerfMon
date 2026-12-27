@@ -157,9 +157,10 @@ function Resolve-QueuePacketPath {
 function ConvertTo-QueueScopePath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
-    $p = $Path.Trim().Trim('"').Trim("'") -replace '\\', '/'
-    while ($p.StartsWith('./')) { $p = $p.Substring(2) }
-    $p = $p.TrimEnd('/')
+    # CFG141(P8/R8): 정규화 규칙을 ConvertTo-CommitScopePath 한 곳으로 합친다(`dir/**` → `dir`).
+    $p = ConvertTo-CommitScopePath -ScopePath $Path
+    # 큐는 단독 /* 를 리터럴로 보존해 같은 선언끼리의 충돌을 감지한다.
+    if (-not $p -and ($Path.Trim().Trim('"').Trim("'") -replace '\\','/') -match '^(?:\./)*/\*/*$') { return '/*' }
     if ([string]::IsNullOrWhiteSpace($p)) { return $null }
     return $p
 }
@@ -499,6 +500,29 @@ for ($i = 0; $i -lt $normIds.Count; $i++) {
         $warnings.Add("$norm — Scope paths 선언이 없어 겹침 검사를 완화합니다(현행 디스패처와 동일).")
     }
     $scopePathsByIndex[$i] = $scopes
+
+    # CFG141(P7/R2/R3): 첫 미완료 단계(-Chain과 같은 되감기 규칙)의 차단 마커·원장 한도를
+    # 읽기 전용으로 검사한다. 실제 실행과 -DryRun 공통이며 파일을 쓰거나 지우지 않는다.
+    $pipelineStatus = Get-PacketPipelineStatus -PacketPath $packetPath
+    $queueLogDirAbs = Get-QueueLogDir
+    $startStage = Resolve-PipelineStartStage -PipelineStatus $pipelineStatus -LogDirPath $queueLogDirAbs -TaskId $norm
+    if ($startStage) {
+        $startLimit = Get-StageLedgerLimitStatus -LogDirPath $queueLogDirAbs -TaskId $norm -Stage $startStage
+        if ($startLimit.Blocked) {
+            $startResetCmd = Get-StageLedgerResetCommand -TaskId $norm -Stage $startStage
+            $failures.Add("$norm — 시작 단계($startStage)가 막혀 있습니다: $($startLimit.Reason). 초기화: $startResetCmd")
+        }
+        $queueStages = @('impl', 'qa', 'integration')
+        $startStageIndex = [array]::IndexOf($queueStages, $startStage)
+        for ($laterIndex = $startStageIndex + 1; $laterIndex -lt $queueStages.Count; $laterIndex++) {
+            $laterStage = $queueStages[$laterIndex]
+            $laterLimit = Get-StageLedgerLimitStatus -LogDirPath $queueLogDirAbs -TaskId $norm -Stage $laterStage
+            if ($laterLimit.Blocked) {
+                $laterResetCmd = Get-StageLedgerResetCommand -TaskId $norm -Stage $laterStage
+                $warnings.Add("$norm — 뒤 단계($laterStage)가 막혀 있습니다: $($laterLimit.Reason). 초기화: $laterResetCmd")
+            }
+        }
+    }
 }
 
 # ── 검사 2: 의존(Blocked by) ────────────────────────────────────────────────

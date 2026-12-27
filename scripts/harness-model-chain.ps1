@@ -55,6 +55,29 @@ function Get-SwitchableFailureClass {
     return ''
 }
 
+# CFG141(P1/R5): codex 로그인 만료 판정. ANSI 코드와 앞 공백을 뗀 마지막 비어 있지 않은 10줄에서
+# `ERROR:`로 시작하면서 만료 문구를 포함하는 줄만 본다. MCP 401 줄이나 대화 본문의 인용
+# (줄이 `ERROR:`로 시작하지 않음)을 로그인 만료로 오판하지 않는다. 다른 어댑터는 대상이 아니다.
+function Test-CodexAuthenticationFailure {
+    param([string]$Adapter, [object]$ExitCode, [string]$LogText)
+    if ($null -eq $ExitCode -or [int64]$ExitCode -eq 0) { return $false }
+    if ([string]::IsNullOrWhiteSpace($Adapter) -or $Adapter.Trim().ToLowerInvariant() -ne 'codex') { return $false }
+    if ([string]::IsNullOrWhiteSpace($LogText)) { return $false }
+    $clean = [regex]::Replace($LogText, '\x1b\[[0-9;?]*[A-Za-z]', '')
+    $lines = @($clean -split '\r?\n' | ForEach-Object { ($_ -replace '^\s+', '').TrimEnd() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($lines.Count -eq 0) { return $false }
+    $patterns = @('refresh token was revoked', 'log out and sign in again', 'token_revoked')
+    $start = [math]::Max(0, $lines.Count - 10)
+    for ($i = $start; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if (-not $line.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) { continue }
+        foreach ($p in $patterns) {
+            if ($line.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        }
+    }
+    return $false
+}
+
 function Resolve-ModelChain {
     param([hashtable]$Config, [string]$Stage)
 
@@ -366,6 +389,11 @@ function Classify-AttemptFailure {
     if ($Attempt.ExitCode -eq 0) { return $outcome }
     $logBytes = if (Test-Path $logAbs) { (Get-Item $logAbs).Length } else { 0 }
     $tail = if (Test-Path $logAbs) { (Get-Content $logAbs -Tail 40 -ErrorAction SilentlyContinue) -join "`n" } else { '' }
+    # CFG141(P1/R5): codex 로그인 만료는 다른 어떤 분류보다 먼저 authentication으로 돌려준다.
+    if ([string]$Attempt.Adapter -eq 'codex' -and $Attempt.ExitCode -ne 0) {
+        $authLogText = if (Test-Path $logAbs) { Get-Content -LiteralPath $logAbs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { '' }
+        if (Test-CodexAuthenticationFailure -Adapter ([string]$Attempt.Adapter) -ExitCode $Attempt.ExitCode -LogText $authLogText) { return 'authentication' }
+    }
     # CFG138(R3): exit 126 + tail의 Argument list too long은 모델 폴백/무산출 판정보다 먼저
     # 결정론적 인자 길이 초과로 분류한다. 다른 exit 126은 현행 Get-SwitchableFailureClass로 보낸다.
     if ($Attempt.ExitCode -eq 126 -and $tail -match 'Argument list too long') {
