@@ -32,6 +32,8 @@ function Get-SwitchableFailureClass {
         'only available hosted in China',
         'requires explicit opt in',
         'model not found',
+        # opencode v2(2.7.0)의 모델 부재 문구: `Error: Model unavailable: <provider>/<model>`
+        'Model unavailable',
         'Unknown model',
         'No such model',
         'model is not available',
@@ -274,7 +276,8 @@ function Write-InstantFailureDiagnostics {
         # (iii) 경과 시간이 임계(기본 30초) 미만
         if ($ElapsedSeconds -ge $ThresholdSeconds) { return }
 
-        $variant = if ($ToolCmd -match '(?:^|\s)--variant\s+([^\s''"]+)') { $matches[1] } else { $null }
+        # opencode v2는 `-m provider/model#variant`, 다른 어댑터는 `--variant` 형식이다.
+        $variant = if ($ToolCmd -match '(?:^|\s)(?:--variant\s+|-m\s+[^\s''"#]+#)([^\s''"]+)') { $matches[1] } else { $null }
         $flags = New-Object System.Collections.Generic.List[string]
         if ($variant) { $flags.Add("--variant $variant") }
         $effort = if ($ToolCmd -match '(?:^|\s)--effort\s+([^\s''"]+)') { $matches[1] } else { $null }

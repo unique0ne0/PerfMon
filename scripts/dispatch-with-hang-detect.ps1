@@ -195,7 +195,7 @@ $script:CleanupStarted = $false
 # Routes.independent-planned/claude-planned와 같은 순서를 유지한다.
 $StageConfig = @{
     'impl' = @{
-        Command = 'opencode run --pure --auto -m {MODEL} --variant medium'
+        Command = 'opencode run --standalone --auto -m {MODEL}#medium'
         ModelFallback = @('opencode-go/deepseek-v4.1-flash', 'opencode-go/glm-5.3-flash', 'opencode-go/mimo-v2.6-flash', 'opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle')
         DefaultPrompt = "작업 $TaskId — [②구현] handoff 확인하고 패킷의 Done When과 Amendments를 충실히 따라 다음 단계 구현을 진행해. 구현 완료 후 [③자체리뷰] 제로베이스에서 개발 의도·계획 반영 여부와 로직·코드 품질을 점검하고 필요시 수정해. 이어서 scripts/verify.ps1 게이트를 통과시키고 Pipeline Status ②③을 갱신해. Required Reading에 절·줄 범위가 지정된 항목은 그 범위를 먼저 읽고, 범위 밖은 필요할 때만 읽어"
         LogFile = "$TaskLogPrefix-impl.log"
@@ -467,15 +467,15 @@ function Build-ToolCommand {
     $q = ConvertTo-BashSingleQuoted $p
     $cmd = if ($Model) { $Config.Command -replace '\{MODEL\}', $Model } else { $Config.Command }
     # CFG046 R11 / CFG054: 어댑터 커맨드는 model-profile.ps1 의 Get-AdapterInvocationArgv 공용 플래그 테이블을 따른다.
-    # 스테이지별 기본 어댑터(qa: codex, integration: claude)와 impl Command 템플릿(--variant 제거)은 그대로 유지한다.
+    # 스테이지별 기본 어댑터(qa: codex, integration: claude)와 impl Command 템플릿(#variant 제거)은 그대로 유지한다.
     $targetAdapter = $null
     switch ($Stage) {
         'impl' {
             if ($Config.Adapter -and $Config.Adapter -ne 'opencode') {
                 $targetAdapter = $Config.Adapter
             } else {
-                if ($Model -and $Model -match '(?i)(big-pickle|free|flash)' -and $cmd -match ' --variant \S+') {
-                    $cmd = $cmd -replace ' --variant \S+', ''
+                if ($Model -and $Model -match '(?i)(big-pickle|free|flash)' -and $cmd -match '#[\w-]+(?=\s|$)') {
+                    $cmd = $cmd -replace '#[\w-]+(?=\s|$)', ''
                 }
                 return "$cmd $q"
             }

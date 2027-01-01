@@ -1344,7 +1344,9 @@ function Get-AdapterExecutable {
 # 프롬프트 자리에 '<PROMPT>' 센티널 토큰을 포함한 argv 배열을 반환한다.
 # orchestrate-packet(ConvertTo-CoordinatorArgv), model-profile(Build-AntigravityCommand),
 # dispatch-with-hang-detect(Build-ToolCommand) 세 소비자가 이 공용 테이블을 공유한다.
-# (opencode: 'opencode run --pure --auto' allow-all 승인 계약을 고정한다)
+# (opencode: 'opencode run --standalone --auto' allow-all 승인 계약을 고정한다.
+# opencode v2는 기본으로 백그라운드 서버에서 작업하므로 CLI를 강제 종료해도 작업이 계속된다.
+# --standalone 이 있어야 서버가 자식 프로세스가 되어 hang 종료 시 함께 끝난다. v2에는 --pure 가 없다.)
 function Get-AdapterInvocationArgv {
     param(
         [ValidateSet('claude','codex','opencode','gemini','antigravity')][string]$Adapter,
@@ -1367,7 +1369,7 @@ function Get-AdapterInvocationArgv {
             return @('exec', '<PROMPT>', '-m', $Model, '-s', 'danger-full-access', '-o', $ReportFile)
         }
         'opencode' {
-            return @('run', '--pure', '--auto', '-m', $Model, '<PROMPT>')
+            return @('run', '--standalone', '--auto', '-m', $Model, '<PROMPT>')
         }
         'gemini' {
             return @('--approval-mode', 'yolo', '-m', $Model, '<PROMPT>')

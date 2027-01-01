@@ -212,7 +212,7 @@ function Build-OpencodeContinuationCommand {
     param([hashtable]$Config, [string]$Model, [string]$SessionId)
     if (-not $SessionId) { throw 'Opencode continuation requires session ID.' }
     $prompt = ConvertTo-BashSingleQuoted 'Continue the same assigned stage from the existing session. Do not restart discovery, do not create a fresh dispatch cycle, and preserve all existing safety restrictions.'
-    return "opencode run --pure --auto -m $Model -s $SessionId $prompt"
+    return "opencode run --standalone --auto -m $Model -s $SessionId $prompt"
 }
 
 function Build-CodexContinuationCommand {
