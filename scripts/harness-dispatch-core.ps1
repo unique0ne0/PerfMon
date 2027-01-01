@@ -3138,6 +3138,9 @@ function Invoke-ManualStageTermination {
     $detail = if ([string]::IsNullOrWhiteSpace($ReasonText)) { '' } else { " — $ReasonText" }
     $reason = if ($Complete) { "수동 완료 — 사용자 권한으로 단계 실행 종결$detail" } else { "수동 중단 — 사용자 권한으로 실행 중단$detail" }
     Write-StageState -Stage $Stage -Cycle $cycle -State $target -ProcessId $PID -EvidencePaths $evidence -Reason $reason -Model $null -ManualIntervention
+    # BH-BL-138: 수동 완료한 단계의 실패 마커가 남으면 Resolve-PipelineStartStage가 그 단계로 되감아
+    # -Chain이 끝난 단계를 다시 실행한다. lease 기록 뒤에 해소하고, 수동 중단은 실패 증거이므로 남긴다.
+    if ($Complete) { Clear-FailureMarker -Stage $Stage }
     $mark = if ($Complete) { '✅' } else { '❌' }
     Write-Log "$mark [$Stage] 수동 $(if ($Complete) { '완료' } else { '중단' }) — terminal lease '$target' 기록 (cycle $cycle, reason: $reason)" SUCCESS
     return 0
