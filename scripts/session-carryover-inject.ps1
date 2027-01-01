@@ -202,12 +202,12 @@ function Get-CarryoverPendingItems {
 }
 
 # ── 처리 대기 목록 단일 모델 (세션 시작 systemMessage · /0 공용) ──────────────────
-# 4개 구역으로 묶고 통번호를 매긴다:  n. 제목 (id) + 다음 줄 요약
+# 4개 구역으로 묶고 통번호를 매긴다:  tt1. 제목 (id) + 다음 줄 요약
 #   처리대상패킷 = 라우터 ACTIVE 패킷 + 인계 [지금처리]
 #   사용자결정필요 = [사용자결정대기] [승인대기]
 #   다음순서 = [다음순서] + 도래한 [시간경과] + 태그 없음·기타
 #   관찰/보류 = 미도래·날짜 미상 [시간경과] + 라우터 WAITING·장기보류·기타 상태
-#   개선후보 = backlog.md 미해결 표에서 summary가 `[개선]`으로 시작하는 행.  번호 대신 z1, z2…
+#   개선후보 = backlog.md 미해결 표에서 summary가 `[개선]`으로 시작하는 행.  tt 대신 z1, z2…
 $script:ListSectionOrder = @('처리대상패킷', '사용자결정필요', '개선후보', '다음순서', '관찰/보류')
 
 function Get-CarryoverSection {
@@ -480,7 +480,7 @@ function Format-OneLineDesc {
 }
 
 function Format-PendingList {
-    # 항목을 `n. 제목 (id)` + 다음 줄(4칸) 요약 한 줄 통번호 목록으로 만든다.  요약은 96칸을 넘으면 '…'로 끊는다(2026-12-04).  MaxBytes > 0이면 줄 단위로만 자르고
+    # 항목을 `ttN. 제목 (id)` + 다음 줄(4칸) 요약 한 줄 통번호 목록으로 만든다.  요약은 96칸을 넘으면 '…'로 끊는다(2026-12-04).  MaxBytes > 0이면 줄 단위로만 자르고
     # `…외 N건`을 붙인다(UTF-8 코드포인트·항목 분할 금지).  0건이면 $null(레인 줄만 있는 경우는
     # 호출자가 처리한다).  LaneLine이 있으면 목록 첫 줄에 그대로 둔다.
     # CFG130: -GroupByLane(전체 보기 전용)이고 shared가 아닌 레인 항목이 1건 이상일 때만
@@ -520,7 +520,7 @@ function Format-PendingList {
             foreach ($e in $inSec) {
                 # 개선후보는 미결 목록 번호와 섞이지 않게 z1, z2… 로 따로 센다(`z`는 개선후보 전용 시스템 부호 — 전역 7항)(개선후보는 항상 미분류 블록).
                 # 목록은 ```text 블록 안에 표시하므로 마크다운 장치(**·.·끝 공백 2칸)를 쓰지 않는다(2026-12-02 사용자 지시)
-                if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "$n" }
+                if ($e.IsImprovement) { $a++; $label = "z$a" } else { $n++; $label = "tt$n" }
                 if ($e.Desc) {
                     $text = "$label. $($e.Title) ($($e.Id))$Nl    $(Format-OneLineDesc -Text $e.Desc -Width 96)"
                 } else {
