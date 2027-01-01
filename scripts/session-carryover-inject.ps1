@@ -736,7 +736,10 @@ function Add-ActivityDay {
 }
 
 try {
-    $stdinText = [Console]::In.ReadToEnd()
+    # 목록(/0)은 ProjectRoot를 받으면 stdin을 쓰지 않는다. 호출 셸이 stdin을 닫지 않으면
+    # EOF를 끝없이 기다리므로 읽지 않는다. 훅(Start/Prompt)과 cwd 탐색이 필요한 List만 읽는다.
+    $stdinText = ''
+    if ($Event -ne 'List' -or [string]::IsNullOrWhiteSpace($ProjectRoot)) { $stdinText = [Console]::In.ReadToEnd() }
     $hookPayload = $null
     if (-not [string]::IsNullOrWhiteSpace($stdinText)) {
         try { $hookPayload = $stdinText | ConvertFrom-Json } catch { $hookPayload = $null }
