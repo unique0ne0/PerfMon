@@ -833,7 +833,17 @@ function Invoke-AgyUsageCommand {
         $psi.CreateNoWindow = $true
         $process = New-Object System.Diagnostics.Process
         $process.StartInfo = $psi
-        $null = $process.Start()
+        # Windows PowerShell 5.1은 콘솔 입력이 UTF-8이면 Start()에서 자식 stdin에 BOM 3바이트를 써 넣는다.
+        # 시작하는 동안만 BOM 없는 인코딩으로 바꿔 stdin을 빈 상태로 유지한다.
+        $savedInputEncoding = $null
+        try {
+            if ([Console]::InputEncoding.GetPreamble().Length -gt 0) {
+                $savedInputEncoding = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+            }
+        } catch { }
+        try { $null = $process.Start() }
+        finally { if ($null -ne $savedInputEncoding) { try { [Console]::InputEncoding = $savedInputEncoding } catch { } } }
         try { $process.StandardInput.Close() } catch { }
         $stdoutStream = $process.StandardOutput.BaseStream
         $stderrStream = $process.StandardError.BaseStream
