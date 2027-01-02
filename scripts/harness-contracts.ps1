@@ -247,6 +247,167 @@ function Get-SensitiveChangePushProhibitionInstruction {
     return 'QA 생략 — 쿼터 소진 및 민감 변경: 커밋까지만 수행하고 원격 push 전에 사용자 확인을 받는다 — 원격 push 금지, 완료 보고에 QA 생략 사유를 따로 기록'
 }
 
+# CFG142 R5: Go 대체 QA(같은 팀 모델이 QA) 근거 파일 logs/<TaskId>-qa-same-team.json.
+function Test-SameTeamQaEvidence {
+    param(
+        [string]$TaskId,
+        [string]$LogDir
+    )
+    $result = [ordered]@{
+        Present = $false
+        Valid = $false
+        SameTeamQa = $false
+        CycleMismatch = $false
+        ForcePushRestriction = $false
+        FilePath = $null
+        Evidence = $null
+        Reason = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($LogDir)) {
+        $result.Reason = 'missing taskId or logDir'
+        return [pscustomobject]$result
+    }
+    if (-not [IO.Path]::IsPathRooted($LogDir) -and (Get-Command Resolve-RepoPath -ErrorAction SilentlyContinue)) { $LogDir = Resolve-RepoPath $LogDir }
+    $path = Join-Path $LogDir "$TaskId-qa-same-team.json"
+    $result.FilePath = $path
+    if (-not (Test-Path -LiteralPath $path)) {
+        $result.Reason = 'missing'
+        return [pscustomobject]$result
+    }
+    $result.Present = $true
+    $ev = $null
+    try { $ev = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop } catch { $ev = $null }
+    if ($null -eq $ev -or -not $ev.PSObject.Properties['schemaVersion'] -or [string]$ev.schemaVersion -ne '1' -or [string]$ev.taskId -ne $TaskId -or [string]$ev.stage -ne 'qa') {
+        $result.Reason = 'invalid schema'
+        return [pscustomobject]$result
+    }
+    $cycle = 0
+    try { $cycle = [int]$ev.qaCycle } catch { $cycle = 0 }
+    if ($cycle -le 0 -or [string]::IsNullOrWhiteSpace([string]$ev.reviewModel)) {
+        $result.Reason = 'missing fields'
+        return [pscustomobject]$result
+    }
+    $result.Valid = $true
+    $result.Evidence = $ev
+    $implTeams = @()
+    if ($ev.PSObject.Properties['implTeams'] -and $null -ne $ev.implTeams) {
+        foreach ($itRaw in @($ev.implTeams)) {
+            $it = ([string]$itRaw).Trim().ToLowerInvariant()
+            if ($it -eq 'opencode-go' -or $it -eq 'opencode-free' -or $it -eq 'opencode' -or $it -eq 'antigravity' -or $it -eq 'gemini') {
+                if ($it -eq 'opencode-go' -or $it -eq 'opencode-free' -or $it -eq 'opencode') { $it = 'opencode' }
+                elseif ($it -eq 'antigravity' -or $it -eq 'gemini') { $it = 'gemini' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($it) -and $implTeams -notcontains $it) { $implTeams += $it }
+        }
+    }
+    if ($implTeams.Count -eq 0) {
+        # 구현 팀을 알 수 없으면 안전한 쪽(같은 팀으로 간주)으로 본다.
+        $result.SameTeamQa = $true
+    } else {
+        $result.SameTeamQa = ($implTeams -contains 'opencode')
+    }
+    $verdictPath = Join-Path $LogDir "$TaskId-qa-verdict.json"
+    $verdictCycle = 0
+    $verdictOk = $false
+    if (Test-Path -LiteralPath $verdictPath) {
+        try {
+            $verdict = Get-Content -LiteralPath $verdictPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $verdict -and $verdict.PSObject.Properties['cycle']) {
+                $verdictCycle = [int]$verdict.cycle
+                if ($verdictCycle -gt 0) { $verdictOk = $true }
+            }
+        } catch { $verdictOk = $false }
+    }
+    if (-not $verdictOk -or $verdictCycle -ne $cycle) { $result.CycleMismatch = $true }
+    $result.ForcePushRestriction = $result.CycleMismatch
+    if (-not $result.CycleMismatch) { $result.Reason = 'ok' }
+    return [pscustomobject]$result
+}
+
+function Set-SameTeamQaEvidence {
+    param(
+        [string]$TaskId,
+        [string]$LogDir,
+        [int]$QaCycle,
+        [string]$ReviewModel,
+        [string[]]$ImplTeams = @(),
+        [object[]]$ImplModels = @(),
+        [DateTime]$RecordedAt = (Get-Date)
+    )
+    if ([string]::IsNullOrWhiteSpace($TaskId) -or [string]::IsNullOrWhiteSpace($LogDir) -or $QaCycle -le 0 -or [string]::IsNullOrWhiteSpace($ReviewModel)) { return $null }
+    $rel = "$LogDir/$TaskId-qa-same-team.json"
+    $abs = $rel
+    if (-not [IO.Path]::IsPathRooted($rel) -and (Get-Command Resolve-RepoPath -ErrorAction SilentlyContinue)) { $abs = Resolve-RepoPath $rel }
+    $parent = Split-Path -Parent $abs
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -ItemType Directory -Path $parent -Force }
+    $safeModels = @()
+    foreach ($m in @($ImplModels)) {
+        if ($null -eq $m) { continue }
+        if ($m -is [string]) { $safeModels += [pscustomobject]@{ model = [string]$m; family = ''; team = '' } }
+        elseif ($m -is [System.Collections.IDictionary]) { $safeModels += [pscustomobject]@{ model = [string]$m['model']; family = [string]$m['family']; team = [string]$m['team'] } }
+        else {
+            $modelName = ''; $modelFamily = ''; $modelTeam = ''
+            if ($m.PSObject.Properties['model']) { $modelName = [string]$m.model }
+            if ($m.PSObject.Properties['family']) { $modelFamily = [string]$m.family }
+            if ($m.PSObject.Properties['team']) { $modelTeam = [string]$m.team }
+            $safeModels += [pscustomobject]@{ model = $modelName; family = $modelFamily; team = $modelTeam }
+        }
+    }
+    $value = [ordered]@{
+        schemaVersion = 1
+        taskId = $TaskId
+        stage = 'qa'
+        qaCycle = $QaCycle
+        reviewModel = [string]$ReviewModel
+        implTeams = @($ImplTeams | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        implModels = @($safeModels)
+        recordedAt = $RecordedAt.ToUniversalTime().ToString('o')
+    }
+    if (Get-Command Write-AtomicJson -ErrorAction SilentlyContinue) {
+        Write-AtomicJson -Path $abs -Value $value -Depth 6
+    } else {
+        [System.IO.File]::WriteAllText($abs, ($value | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    return $abs
+}
+
+function Test-SameTeamQaSensitivePushRestriction {
+    param([string]$PacketPath, [bool]$SameTeamQa)
+    if (-not $SameTeamQa) { return $false }
+    $policy = Get-PacketSensitiveChangePolicy -PacketPath $PacketPath
+    return ($policy.Sensitive -ne 'no')
+}
+
+function Get-SameTeamQaPushProhibitionInstruction {
+    return '같은 팀 모델이 QA 및 민감 변경: 커밋까지만 수행하고 원격 push 전에 사용자 확인을 받는다 — 원격 push 금지, 완료 보고에 같은 팀 모델이 QA였음을 따로 기록'
+}
+
+function Get-GoReviewReviewProfileNames {
+    param([object]$ProfileConfig, [object[]]$ReviewModels)
+    $names = @()
+    if ($null -eq $ProfileConfig -or -not $ProfileConfig.PSObject.Properties['profiles'] -or $null -eq $ProfileConfig.profiles) { return $names }
+    foreach ($rm in @($ReviewModels)) {
+        $m = [string]$rm
+        if ([string]::IsNullOrWhiteSpace($m)) { continue }
+        $found = $null
+        foreach ($p in @($ProfileConfig.profiles.PSObject.Properties)) {
+            if ($p.Name -like 'opencode-go-review-*' -and [string]$p.Value.model -eq $m -and [string]$p.Value.adapter -eq 'opencode') { $found = $p.Name; break }
+        }
+        if ($found -and $names -notcontains $found) { $names += $found }
+    }
+    return $names
+}
+
+function Get-ChainRuntimeImplEntry {
+    $entry = $null
+    if (-not (Get-Command Read-ChainRuntime -ErrorAction SilentlyContinue)) { return $entry }
+    try {
+        $runtime = Read-ChainRuntime
+        if ($null -ne $runtime -and $null -ne $runtime.stages -and $null -ne $runtime.stages.impl) { $entry = $runtime.stages.impl }
+    } catch { $entry = $null }
+    return $entry
+}
+
 # CFG136(R4): Auto Push: false 패킷이면 Integration 프롬프트에 push 금지 지시를 멱등하게 주입한다.
 # 호출자가 DefaultPrompt를 쓴 경우와 명시 -Prompt를 준 경우 모두 최종 basePrompt에 적용된다.
 function Add-PushProhibitionNotice {
@@ -714,3 +875,457 @@ function Get-IntegrationCommitScopeNotice {
     return $notice
 }
 
+# ── CFG142: Go 잔량 조회·리뷰 대체 판정 ─────────────────────────────────────
+
+function Get-GoQuotaCachePath {
+    # 기존 쿼터 캐시(claude-quota.json·agy-quota.json)와 같은 위치에 둔다.
+    param([string]$Path)
+    if (-not [string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+    if ([string]::IsNullOrWhiteSpace($userHome)) { return $null }
+    return (Join-Path $userHome '.agents\harness\logs\go-quota.json')
+}
+
+function ConvertTo-GoReviewNumber {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    $text = $null
+    if ($Value -is [string]) { $text = $Value }
+    else {
+        try { $text = [System.Convert]::ToString($Value, [Globalization.CultureInfo]::InvariantCulture) } catch { return $null }
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $parsed = 0.0
+    if (-not [double]::TryParse($text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) { return $null }
+    if ([double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) { return $null }
+    return $parsed
+}
+
+function ConvertTo-GoReviewDateTime {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) { return ([DateTime]$Value).ToUniversalTime() }
+    $text = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $parsed = [DateTime]::MinValue
+    if (-not [DateTime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { return $null }
+    return $parsed.ToUniversalTime()
+}
+
+function ConvertFrom-GoUsageResponse {
+    # 응답: { usage: { rolling|weekly|monthly: { status, percent, resetsAt } } }
+    # percent는 사용률(0~100)이다. 잔량 = 100 - percent. 키·원문은 남기지 않는다.
+    param([object]$Response, [DateTime]$ObservedAt = (Get-Date))
+    if ($null -eq $Response) { return $null }
+    if (-not $Response.PSObject.Properties['usage']) { return $null }
+    $usage = $Response.usage
+    if ($null -eq $usage) { return $null }
+    $windows = [ordered]@{}
+    foreach ($name in @('rolling', 'weekly', 'monthly')) {
+        if (-not $usage.PSObject.Properties[$name]) { return $null }
+        $w = $usage.$name
+        if ($null -eq $w) { return $null }
+        if (-not $w.PSObject.Properties['status'] -or -not $w.PSObject.Properties['percent'] -or -not $w.PSObject.Properties['resetsAt']) { return $null }
+        $status = ([string]$w.status).Trim().ToLowerInvariant()
+        if ($status -ne 'ok') { return $null }
+        $percent = ConvertTo-GoReviewNumber -Value $w.percent
+        if ($null -eq $percent -or $percent -lt 0 -or $percent -gt 100) { return $null }
+        $resetsUtc = ConvertTo-GoReviewDateTime -Value $w.resetsAt
+        if ($null -eq $resetsUtc) { return $null }
+        $remaining = 100.0 - $percent
+        if ($remaining -lt 0) { $remaining = 0.0 }
+        if ($remaining -gt 100) { $remaining = 100.0 }
+        $windows[$name] = [pscustomobject]@{
+            remainingPercent = $remaining
+            resetsAt = $resetsUtc.ToString('o')
+        }
+    }
+    return [pscustomobject]@{
+        schemaVersion = 1
+        observedAt = $ObservedAt.ToUniversalTime().ToString('o')
+        windows = [pscustomobject]@{
+            rolling = $windows['rolling']
+            weekly = $windows['weekly']
+            monthly = $windows['monthly']
+        }
+    }
+}
+
+function Read-GoQuotaCache {
+    param([string]$Path, [object]$Policy, [DateTime]$Now = (Get-Date))
+    $result = [ordered]@{ Valid = $false; Reason = $null; Snapshot = $null }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
+        $result.Reason = 'missing-cache'
+        return [pscustomobject]$result
+    }
+    $json = $null
+    try { $json = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop } catch { $json = $null }
+    if ($null -eq $json -or -not $json.PSObject.Properties['schemaVersion'] -or [string]$json.schemaVersion -ne '1' -or -not $json.PSObject.Properties['windows']) {
+        $result.Reason = 'invalid-cache'
+        return [pscustomobject]$result
+    }
+    $observedUtc = ConvertTo-GoReviewDateTime -Value $json.observedAt
+    if ($null -eq $observedUtc) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+    $maxAge = 10.0
+    if ($null -ne $Policy -and $Policy.PSObject.Properties['telemetryMaxAgeMinutes']) {
+        $parsedMax = ConvertTo-GoReviewNumber -Value $Policy.telemetryMaxAgeMinutes
+        if ($null -ne $parsedMax -and $parsedMax -gt 0) { $maxAge = $parsedMax }
+    }
+    $ageMinutes = ($Now.ToUniversalTime() - $observedUtc).TotalMinutes
+    if ($ageMinutes -gt $maxAge) { $result.Reason = 'cache-expired'; return [pscustomobject]$result }
+    if ($ageMinutes -lt -5) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+    $windows = [ordered]@{}
+    foreach ($name in @('rolling', 'weekly', 'monthly')) {
+        $w = $null
+        if ($json.windows.PSObject.Properties[$name]) { $w = $json.windows.$name }
+        if ($null -eq $w) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+        if (-not $w.PSObject.Properties['remainingPercent'] -or -not $w.PSObject.Properties['resetsAt']) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+        $rem = ConvertTo-GoReviewNumber -Value $w.remainingPercent
+        if ($null -eq $rem -or $rem -lt 0 -or $rem -gt 100) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+        $resetsUtc = ConvertTo-GoReviewDateTime -Value $w.resetsAt
+        if ($null -eq $resetsUtc) { $result.Reason = 'invalid-cache'; return [pscustomobject]$result }
+        $windows[$name] = [pscustomobject]@{ remainingPercent = $rem; resetsAt = $resetsUtc.ToString('o') }
+    }
+    $result.Snapshot = [pscustomobject]@{
+        schemaVersion = 1
+        observedAt = $observedUtc.ToString('o')
+        windows = [pscustomobject]@{
+            rolling = $windows['rolling']
+            weekly = $windows['weekly']
+            monthly = $windows['monthly']
+        }
+    }
+    $result.Valid = $true
+    $result.Reason = 'ok'
+    return [pscustomobject]$result
+}
+
+function Update-GoQuotaTelemetry {
+    # Go 사용량 조회(GET https://opencode.ai/inference/go/v1/usage). 10초 제한·재시도 없음.
+    # 키는 헤더로만 보내고 명령줄·로그·캐시·예외 문구에 남기지 않는다.
+    param(
+        [string]$CachePath,
+        [object]$Policy = $null,
+        [DateTime]$Now = (Get-Date),
+        [scriptblock]$Invoker = $null,
+        [string]$AuthPath = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($CachePath)) { $CachePath = Get-GoQuotaCachePath }
+    if ([string]::IsNullOrWhiteSpace($CachePath)) { return $null }
+    $key = ''
+    try {
+        if ([string]::IsNullOrWhiteSpace($AuthPath)) {
+            $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+            if (-not [string]::IsNullOrWhiteSpace($userHome)) { $AuthPath = Join-Path $userHome '.local\share\opencode\auth.json' }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($AuthPath) -and (Test-Path -LiteralPath $AuthPath)) {
+            $auth = Get-Content -LiteralPath $AuthPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $auth -and $auth.PSObject.Properties['opencode-go'] -and $null -ne $auth.'opencode-go'.key) {
+                $key = [string]$auth.'opencode-go'.key
+            }
+        }
+    } catch { $key = '' }
+    if ([string]::IsNullOrWhiteSpace($key)) { return $null }
+    $uri = 'https://opencode.ai/inference/go/v1/usage'
+    $headers = @{ Authorization = "Bearer $key" }
+    $timeoutMs = 10000
+    $content = $null
+    try {
+        if ($null -ne $Invoker) {
+            $content = [string](& $Invoker $uri $headers $timeoutMs)
+        } else {
+            $request = [System.Net.HttpWebRequest]::Create($uri)
+            $request.Method = 'GET'
+            $request.Timeout = $timeoutMs
+            $request.ReadWriteTimeout = $timeoutMs
+            $request.Accept = 'application/json'
+            $request.Headers.Add('Authorization', "Bearer $key")
+            $response = $request.GetResponse()
+            try {
+                $stream = $response.GetResponseStream()
+                $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $response.Close() }
+        }
+    } catch {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
+            $statusText = 'network-error'
+            try { if ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $statusText = "http-$([int]$_.Exception.Response.StatusCode)" } } catch { }
+            Write-Log "Go 사용량 조회 실패(${statusText}) — 대체 리뷰를 생략합니다" WARN
+        }
+        return $null
+    }
+    $parsed = $null
+    try { $parsed = $content | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
+    if ($null -eq $parsed) { return $null }
+    $snapshot = ConvertFrom-GoUsageResponse -Response $parsed -ObservedAt $Now
+    if ($null -eq $snapshot) { return $null }
+    try {
+        $parent = Split-Path -Parent $CachePath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -ItemType Directory -Path $parent -Force }
+        if (Get-Command Write-AtomicJson -ErrorAction SilentlyContinue) {
+            Write-AtomicJson -Path $CachePath -Value $snapshot -Depth 6
+        } else {
+            [System.IO.File]::WriteAllText($CachePath, ($snapshot | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+        }
+    } catch { }
+    return $snapshot
+}
+
+function Get-GoQuotaAssessment {
+    param(
+        [object]$Policy,
+        [string]$CachePath,
+        [DateTime]$Now = (Get-Date),
+        [switch]$AllowQuery,
+        [scriptblock]$Invoker = $null,
+        [string]$AuthPath = $null
+    )
+    $result = [ordered]@{ Eligible = $false; Reason = $null; Snapshot = $null; MinRemainingPercent = 10 }
+    if ($null -eq $Policy -or -not $Policy.PSObject.Properties['enabled'] -or $Policy.enabled -ne $true) {
+        $result.Reason = 'disabled'
+        return [pscustomobject]$result
+    }
+    $minRemaining = 10.0
+    if ($Policy.PSObject.Properties['minRemainingPercent']) {
+        $parsedMin = ConvertTo-GoReviewNumber -Value $Policy.minRemainingPercent
+        if ($null -ne $parsedMin) { $minRemaining = $parsedMin }
+    }
+    $result.MinRemainingPercent = $minRemaining
+    if ([string]::IsNullOrWhiteSpace($CachePath)) { $CachePath = Get-GoQuotaCachePath }
+    $cache = Read-GoQuotaCache -Path $CachePath -Policy $Policy -Now $Now
+    if (-not $cache.Valid -and $AllowQuery) {
+        $null = Update-GoQuotaTelemetry -CachePath $CachePath -Policy $Policy -Now $Now -Invoker $Invoker -AuthPath $AuthPath
+        $cache = Read-GoQuotaCache -Path $CachePath -Policy $Policy -Now $Now
+    }
+    if (-not $cache.Valid) {
+        $result.Reason = $cache.Reason
+        return [pscustomobject]$result
+    }
+    $snapshot = $cache.Snapshot
+    foreach ($name in @('rolling', 'weekly', 'monthly')) {
+        $rem = ConvertTo-GoReviewNumber -Value $snapshot.windows.$name.remainingPercent
+        if ($null -eq $rem -or $rem -le $minRemaining) {
+            $result.Reason = "window-$name"
+            return [pscustomobject]$result
+        }
+    }
+    $result.Eligible = $true
+    $result.Reason = 'ok'
+    $result.Snapshot = $snapshot
+    return [pscustomobject]$result
+}
+
+function ConvertTo-GoReviewTeamKey {
+    param([object]$Team)
+    $text = ([string]$Team).Trim().ToLowerInvariant()
+    switch ($text) {
+        'opencode-go' { return 'opencode' }
+        'opencode-free' { return 'opencode' }
+        'opencode' { return 'opencode' }
+        'antigravity' { return 'gemini' }
+        'gemini' { return 'gemini' }
+        'codex' { return 'codex' }
+        'claude' { return 'claude' }
+    }
+    return $text
+}
+
+function Get-GoReviewContributingFamilies {
+    # R1: chain-runtime stages.impl의 contributingModels 누적을 검증해 실제 기여 계열을 돌려준다.
+    # 항목이 없거나 팀 누적과 맞지 않거나 계열을 알 수 없으면 Known=$false(호출부는 라우트 전체 제외).
+    param([object]$ProfileConfig, [object]$RuntimeImplEntry)
+    $result = [ordered]@{ Known = $false; Families = @(); Teams = @(); Models = @() }
+    if ($null -eq $RuntimeImplEntry -or $RuntimeImplEntry.contributionHistoryIncomplete) { return [pscustomobject]$result }
+    $contribTeamsRaw = @()
+    if ($RuntimeImplEntry.PSObject.Properties['contributingTeams'] -and $null -ne $RuntimeImplEntry.contributingTeams) {
+        $contribTeamsRaw = @($RuntimeImplEntry.contributingTeams)
+    }
+    $contribTeams = @()
+    foreach ($t in $contribTeamsRaw) {
+        $tk = ConvertTo-GoReviewTeamKey -Team $t
+        if (-not [string]::IsNullOrWhiteSpace($tk) -and $contribTeams -notcontains $tk) { $contribTeams += $tk }
+    }
+    $modelsRaw = @()
+    if ($RuntimeImplEntry.PSObject.Properties['contributingModels'] -and $null -ne $RuntimeImplEntry.contributingModels) {
+        $modelsRaw = @($RuntimeImplEntry.contributingModels)
+    }
+    if ($modelsRaw.Count -eq 0 -or $contribTeams.Count -eq 0) { return [pscustomobject]$result }
+    $families = @()
+    $derivedTeams = @()
+    $modelList = @()
+    foreach ($item in $modelsRaw) {
+        $mName = ''
+        $mFamily = ''
+        $mTeam = ''
+        if ($item -is [string]) {
+            $mName = [string]$item
+        } elseif ($item -is [System.Collections.IDictionary]) {
+            if ($item.Contains('model')) { $mName = [string]$item['model'] }
+            if ($item.Contains('family')) { $mFamily = [string]$item['family'] }
+            if ($item.Contains('team')) { $mTeam = [string]$item['team'] }
+        } else {
+            if ($item.PSObject.Properties['model']) { $mName = [string]$item.model }
+            if ($item.PSObject.Properties['family']) { $mFamily = [string]$item.family }
+            if ($item.PSObject.Properties['team']) { $mTeam = [string]$item.team }
+        }
+        if ([string]::IsNullOrWhiteSpace($mName)) { return [pscustomobject]$result }
+        $meta = $null
+        if ($null -ne $ProfileConfig -and $ProfileConfig.PSObject.Properties['modelCatalog'] -and $null -ne $ProfileConfig.modelCatalog) {
+            $meta = $ProfileConfig.modelCatalog.$mName
+        }
+        if ($null -eq $meta -or ($mFamily -and $mFamily -ne $meta.family) -or
+            ($mTeam -and (ConvertTo-GoReviewTeamKey $mTeam) -ne (ConvertTo-GoReviewTeamKey $meta.principal))) { return [pscustomobject]$result }
+        if ([string]::IsNullOrWhiteSpace($mFamily) -and $null -ne $meta) { $mFamily = [string]$meta.family }
+        $mFamily = $mFamily.Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($mFamily) -or $mFamily -eq 'unknown') { return [pscustomobject]$result }
+        $teamKey = ''
+        if (-not [string]::IsNullOrWhiteSpace($mTeam)) { $teamKey = ConvertTo-GoReviewTeamKey -Team $mTeam }
+        elseif ($null -ne $meta -and $meta.PSObject.Properties['principal']) { $teamKey = ConvertTo-GoReviewTeamKey -Team ([string]$meta.principal) }
+        if ([string]::IsNullOrWhiteSpace($teamKey)) { return [pscustomobject]$result }
+        if ($derivedTeams -notcontains $teamKey) { $derivedTeams += $teamKey }
+        if ($families -notcontains $mFamily) { $families += $mFamily }
+        $modelList += [pscustomobject]@{ model = $mName; family = $mFamily; team = $teamKey }
+    }
+    if ($derivedTeams.Count -ne $contribTeams.Count) { return [pscustomobject]$result }
+    foreach ($dt in $derivedTeams) { if ($contribTeams -notcontains $dt) { return [pscustomobject]$result } }
+    if ($families.Count -eq 0) { return [pscustomobject]$result }
+    $result.Known = $true
+    $result.Families = @($families)
+    $result.Teams = @($contribTeams)
+    $result.Models = @($modelList)
+    return [pscustomobject]$result
+}
+
+function Get-GoReviewDecision {
+    # CFG142 R3: Go 대체 판정의 단일 함수. 캐시가 유효하면 다시 조회하지 않는다.
+    # AllowQuery가 켜지고 캐시가 없거나 만료됐을 때만 실제 조회한다(호출부가 생략 확정 직후에만 켠다).
+    param(
+        [object]$Policy,
+        [object]$ProfileConfig,
+        [hashtable]$TeamStates = @{},
+        [object]$RuntimeImplEntry = $null,
+        [string[]]$RouteModels = @(),
+        [bool]$ClaudeProxied = $false,
+        [string]$CachePath,
+        [DateTime]$Now = (Get-Date),
+        [switch]$AllowQuery,
+        [scriptblock]$Invoker = $null,
+        [string]$AuthPath = $null,
+        [switch]$UseFirstImplForQa
+    )
+    $result = [ordered]@{
+        Eligible = $false
+        Reason = $null
+        PlanningReviewModel = $null
+        QaModel = $null
+        QaModels = @()
+        FamiliesKnown = $false
+        ContributingFamilies = @()
+        ImplRouteFamilies = @()
+    }
+    if ($null -eq $Policy -or -not $Policy.PSObject.Properties['enabled'] -or $Policy.enabled -ne $true) {
+        $result.Reason = 'disabled'
+        return [pscustomobject]$result
+    }
+    if ($null -eq $ProfileConfig -or -not $ProfileConfig.PSObject.Properties['modelCatalog'] -or -not $ProfileConfig.PSObject.Properties['profiles']) {
+        $result.Reason = 'no-profile-config'
+        return [pscustomobject]$result
+    }
+    if ($null -ne $TeamStates -and $TeamStates.ContainsKey('opencode-go')) {
+        $goState = ([string]$TeamStates['opencode-go']).Trim().ToLowerInvariant()
+        if ($goState -eq 'out') {
+            $result.Reason = 'go-out'
+            return [pscustomobject]$result
+        }
+    }
+    $assessment = Get-GoQuotaAssessment -Policy $Policy -CachePath $CachePath -Now $Now -AllowQuery:$AllowQuery -Invoker $Invoker -AuthPath $AuthPath
+    if (-not $assessment.Eligible) {
+        $result.Reason = "go-quota:$($assessment.Reason)"
+        return [pscustomobject]$result
+    }
+    $models = @()
+    if ($Policy.PSObject.Properties['models'] -and $null -ne $Policy.models) {
+        $models = @($Policy.models | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    if ($models.Count -eq 0) {
+        $result.Reason = 'no-models'
+        return [pscustomobject]$result
+    }
+    $reviewProfileForModel = {
+        param([string]$ModelName)
+        foreach ($p in @($ProfileConfig.profiles.PSObject.Properties)) {
+            if ($p.Name -like 'opencode-go-review-*' -and $ModelName -like 'opencode-go/*' -and
+                [string]$p.Value.model -eq $ModelName -and [string]$p.Value.adapter -eq 'opencode' -and
+                $p.Value.family -eq $ProfileConfig.modelCatalog.$ModelName.family -and -not $p.Value.fallbackProfiles) { return $p.Name }
+        }
+        return $null
+    }
+    $familyForModel = {
+        param([string]$ModelName)
+        $meta = $ProfileConfig.modelCatalog.$ModelName
+        if ($null -eq $meta) { return '' }
+        return ([string]$meta.family).Trim().ToLowerInvariant()
+    }
+    $routeFamilies = @()
+    $firstImplFamily = ''
+    $routeIndex = 0
+    foreach ($rm in @($RouteModels)) {
+        $mf = & $familyForModel ([string]$rm)
+        if ([string]::IsNullOrWhiteSpace($mf) -or $mf -eq 'unknown') { $routeIndex++; continue }
+        if ($routeIndex -eq 0) { $firstImplFamily = $mf }
+        if ($routeFamilies -notcontains $mf) { $routeFamilies += $mf }
+        $routeIndex++
+    }
+    if ([string]::IsNullOrWhiteSpace($firstImplFamily) -and @($RouteModels).Count -gt 0) {
+        $firstImplFamily = & $familyForModel ([string]@($RouteModels)[0])
+    }
+    $result.ImplRouteFamilies = @($routeFamilies)
+
+    # planning_review: 구현 전이므로 구현 첫 모델(deepseek)과 다른 첫 후보.
+    $planningExcluded = @()
+    if (-not [string]::IsNullOrWhiteSpace($firstImplFamily) -and $firstImplFamily -ne 'unknown') { $planningExcluded += $firstImplFamily }
+    if ($ClaudeProxied) { $planningExcluded += 'glm' }
+    foreach ($m in $models) {
+        if ($null -eq (& $reviewProfileForModel $m)) { continue }
+        $fam = & $familyForModel $m
+        if ([string]::IsNullOrWhiteSpace($fam) -or $fam -eq 'unknown') { continue }
+        if ($planningExcluded -contains $fam) { continue }
+        $result.PlanningReviewModel = $m
+        break
+    }
+
+    # QA: 실제 기여 모델 계열 제외. 모르면 라우트 전체 계열 제외(안전한 쪽).
+    $famInfo = Get-GoReviewContributingFamilies -ProfileConfig $ProfileConfig -RuntimeImplEntry $RuntimeImplEntry
+    $result.FamiliesKnown = [bool]$famInfo.Known
+    $result.ContributingFamilies = @($famInfo.Families)
+    $qaExcluded = @()
+    if ($UseFirstImplForQa) {
+        if (-not [string]::IsNullOrWhiteSpace($firstImplFamily) -and $firstImplFamily -ne 'unknown') { $qaExcluded += $firstImplFamily }
+    } elseif ($famInfo.Known) {
+        $qaExcluded = @($famInfo.Families)
+    } else {
+        # D3: a missing history cannot prove that a team change never occurred.
+        $qaExcluded = @($routeFamilies)
+        $models = @()
+    }
+    if ($ClaudeProxied) { $qaExcluded += 'glm' }
+    $qaModels = @()
+    foreach ($m in $models) {
+        if ($null -eq (& $reviewProfileForModel $m)) { continue }
+        $fam = & $familyForModel $m
+        if ([string]::IsNullOrWhiteSpace($fam) -or $fam -eq 'unknown') { continue }
+        if ($qaExcluded -contains $fam) { continue }
+        $qaModels += $m
+    }
+    $result.QaModels = @($qaModels)
+    if ($qaModels.Count -gt 0) { $result.QaModel = [string]$qaModels[0] }
+    if ([string]::IsNullOrWhiteSpace([string]$result.PlanningReviewModel) -and [string]::IsNullOrWhiteSpace([string]$result.QaModel)) {
+        $result.Eligible = $false
+        $result.Reason = 'no-remaining-model'
+        return [pscustomobject]$result
+    }
+    $result.Eligible = $true
+    $result.Reason = 'ok'
+    return [pscustomobject]$result
+}

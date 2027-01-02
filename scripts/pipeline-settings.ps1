@@ -10,6 +10,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = $utf8NoBom; $OutputEncoding = $utf8NoBom
 . (Join-Path $PSScriptRoot 'model-profile.ps1')
+$contractsModule = Join-Path $PSScriptRoot 'harness-contracts.ps1'
+if (Test-Path -LiteralPath $contractsModule) { . $contractsModule }
 $healthModule = Join-Path $PSScriptRoot 'harness-model-chain.ps1'
 if (Test-Path -LiteralPath $healthModule) { . $healthModule }
 $teamPlanModule = Join-Path $PSScriptRoot 'harness-team-plan.ps1'
@@ -78,7 +80,12 @@ function Get-QuotaAwareStageDisplay {
 }
 
 function Get-TeamPlanStageDisplay {
-    param([string]$Team, [string]$Role)
+    param([string]$Team, [string]$Role, [object]$StagePlan = $null)
+    if ($null -ne $StagePlan -and $StagePlan.PSObject.Properties['Reason'] -and [string]$StagePlan.Reason -eq 'go-review-substitute') {
+        if ($StagePlan.PSObject.Properties['ReviewModel'] -and -not [string]::IsNullOrWhiteSpace([string]$StagePlan.ReviewModel)) {
+            return [string]$StagePlan.ReviewModel
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($Team)) { return $null }
     if ($Role -eq 'impl') {
         $routeName = Resolve-TeamPlanImplementationRoute -Team $Team -Config $config
@@ -135,7 +142,20 @@ if (Get-Command Resolve-QuotaTeamPlan -ErrorAction SilentlyContinue) {
         $defaultImplTeam = Get-DefaultImplTeamFromRoute -Config $config
         $preferredTeams = @{ planning = (Get-TeamPlanProfileTeam ([string]$plan.Name)) }
         foreach ($role in @('qa', 'integration')) { $preferredTeams[$role] = Get-TeamPlanProfileTeam (Get-TeamPlanExplicitProfile -Role $role -Config $config) }
-        $teamPlan = Resolve-QuotaTeamPlan -TeamStates $teamStates -DefaultImplTeam $defaultImplTeam -PreferredTeams $preferredTeams
+        # CFG142 P5: /0은 캐시만 읽는다(네트워크 호출 없음). 캐시가 없거나 만료면 지금처럼 생략.
+        $goReviewForDisplay = $null
+        try {
+            if ($config.PSObject.Properties['goReviewPolicy'] -and $null -ne $config.goReviewPolicy) {
+                $routeNameForDisplay = 'independent-planned'
+                if ($config.roles -and $config.roles.PSObject.Properties['impl'] -and -not [string]::IsNullOrWhiteSpace([string]$config.roles.impl)) { $routeNameForDisplay = [string]$config.roles.impl }
+                $routeModelsForDisplay = @()
+                if ($config.routes -and $config.routes.PSObject.Properties[$routeNameForDisplay]) { $routeModelsForDisplay = @($config.routes.$routeNameForDisplay) }
+                $claudeStateForDisplay = if ($teamStates.ContainsKey('claude')) { [string]$teamStates['claude'] } else { 'unknown' }
+                $claudeProxiedForDisplay = ($claudeStateForDisplay -eq 'low' -or $claudeStateForDisplay -eq 'out')
+                $goReviewForDisplay = Get-GoReviewDecision -Policy $config.goReviewPolicy -ProfileConfig $config -TeamStates $teamStates -RouteModels $routeModelsForDisplay -ClaudeProxied:$claudeProxiedForDisplay -CachePath (Get-GoQuotaCachePath) -Now $now -UseFirstImplForQa
+            }
+        } catch { $goReviewForDisplay = $null }
+        $teamPlan = Resolve-QuotaTeamPlan -TeamStates $teamStates -DefaultImplTeam $defaultImplTeam -PreferredTeams $preferredTeams -GoReview $goReviewForDisplay
     } catch { $teamPlan = $null }
 }
 
@@ -146,9 +166,9 @@ if ($null -ne $teamPlan) {
     $qaEntry = $teamPlan.Stages.qa
     $finalEntry = $teamPlan.Stages.integration
     $planValue = if ($planEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $planEntry.Team -Role 'planning' } elseif ($planEntry.Action -eq 'stop') { '중단' } else { '생략' }
-    $reviewValue = if ($reviewEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $reviewEntry.Team -Role 'planning_review' } elseif ($reviewEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $reviewValue = if ($reviewEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $reviewEntry.Team -Role 'planning_review' -StagePlan $reviewEntry } elseif ($reviewEntry.Action -eq 'stop') { '중단' } else { '생략' }
     $implValue = if ($implEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $implEntry.Team -Role 'impl' } elseif ($implEntry.Action -eq 'stop') { '중단' } else { '생략' }
-    $qaValue = if ($qaEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $qaEntry.Team -Role 'qa' } elseif ($qaEntry.Action -eq 'stop') { '중단' } else { '생략' }
+    $qaValue = if ($qaEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $qaEntry.Team -Role 'qa' -StagePlan $qaEntry } elseif ($qaEntry.Action -eq 'stop') { '중단' } else { '생략' }
     $finalValue = if ($finalEntry.Action -eq 'run') { Get-TeamPlanStageDisplay -Team $finalEntry.Team -Role 'integration' } elseif ($finalEntry.Action -eq 'wait') { '대기' } elseif ($finalEntry.Action -eq 'stop') { '중단' } else { '생략' }
     $planDisplayText = $planValue
     $reviewDisplayText = $reviewValue

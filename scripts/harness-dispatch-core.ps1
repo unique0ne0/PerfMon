@@ -1436,7 +1436,11 @@ function Get-TeamQuotaPlanContext {
         [string]$DefaultImplTeam,
         [switch]$RefreshTelemetry,
         [hashtable]$OverrideStates = $null,
-        [datetime]$Now = (Get-Date)
+        [datetime]$Now = (Get-Date),
+        [switch]$AllowGoReviewQuery,
+        [scriptblock]$GoQuotaInvoker = $null,
+        [string]$GoQuotaAuthPath = $null,
+        [string]$GoQuotaCachePath = $null
     )
     if ([string]::IsNullOrWhiteSpace($ProviderHealthPath)) {
         $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
@@ -1498,7 +1502,39 @@ function Get-TeamQuotaPlanContext {
         if ($null -eq $implRuntime -or $null -eq $implRuntime.stages -or $null -eq $implRuntime.stages.impl) { $completed.impl = @($implTeam) }
     }
     $fixed = Get-TeamPlanFixedAssignees -RuntimeRoleBinding $RuntimeRoleBinding -PlanningProfileName $PlanningProfileName -QaProfileName $QaProfileName -IntegrationProfileName $IntegrationProfileName -ImplTeam $implTeam
-    $plan = Resolve-QuotaTeamPlan -TeamStates $states -DefaultImplTeam $DefaultImplTeam -CompletedStages $completed -FixedAssignees $fixed -ImplContributingTeams $implContributingTeams -PreferredTeams @{ qa = (Get-TeamPlanProfileTeam $explicitQaProfile); integration = (Get-TeamPlanProfileTeam $explicitIntegrationProfile) }
+    $preferredTeams = @{ qa = (Get-TeamPlanProfileTeam $explicitQaProfile); integration = (Get-TeamPlanProfileTeam $explicitIntegrationProfile) }
+    $plan = Resolve-QuotaTeamPlan -TeamStates $states -DefaultImplTeam $DefaultImplTeam -CompletedStages $completed -FixedAssignees $fixed -ImplContributingTeams $implContributingTeams -PreferredTeams $preferredTeams
+    # CFG142 P1/R3: Go 대체는 기존 계산이 생략(no-eligible-team)을 확정한 뒤에만 판정한다.
+    # AllowGoReviewQuery가 꺼진 경로(Resolve-DispatchPlan·DryRun·/0·verify)는 캐시만 읽는다.
+    $goReview = $null
+    try {
+        $needsGoReview = $false
+        $prStage = $plan.Stages.planning_review
+        if (-not $AllowGoReviewQuery -and $null -ne $prStage -and $prStage.Action -eq 'skip' -and $prStage.Reason -eq 'no-eligible-team') { $needsGoReview = $true }
+        $qaStageCheck = $plan.Stages.qa
+        if ($null -ne $qaStageCheck -and $qaStageCheck.Action -eq 'skip' -and $qaStageCheck.Reason -eq 'no-eligible-team' -and $plan.Stages.integration.Action -ne 'wait') { $needsGoReview = $true }
+        if ($needsGoReview) {
+            $routeNameForGo = 'independent-planned'
+            if ($RuntimeRoleBinding -and $RuntimeRoleBinding.PSObject.Properties['implementationRoute'] -and -not [string]::IsNullOrWhiteSpace([string]$RuntimeRoleBinding.implementationRoute)) {
+                $routeNameForGo = [string]$RuntimeRoleBinding.implementationRoute
+            } elseif ($ProfileConfig -and $ProfileConfig.PSObject.Properties['roles'] -and $ProfileConfig.roles.PSObject.Properties['impl'] -and -not [string]::IsNullOrWhiteSpace([string]$ProfileConfig.roles.impl)) {
+                $routeNameForGo = [string]$ProfileConfig.roles.impl
+            }
+            $routeModelsForGo = @()
+            if ($ProfileConfig -and $ProfileConfig.PSObject.Properties['routes'] -and $ProfileConfig.routes.PSObject.Properties[$routeNameForGo]) {
+                $routeModelsForGo = @($ProfileConfig.routes.$routeNameForGo)
+            }
+            $goPolicy = $null
+            if ($ProfileConfig -and $ProfileConfig.PSObject.Properties['goReviewPolicy']) { $goPolicy = $ProfileConfig.goReviewPolicy }
+            $goReview = Get-GoReviewDecision -Policy $goPolicy -ProfileConfig $ProfileConfig -TeamStates $states -RuntimeImplEntry (Get-ChainRuntimeImplEntry) -RouteModels $routeModelsForGo -ClaudeProxied:([bool]$plan.ClaudeProxied) -CachePath $GoQuotaCachePath -Now $Now -AllowQuery:$AllowGoReviewQuery -Invoker $GoQuotaInvoker -AuthPath $GoQuotaAuthPath
+            if ($null -ne $goReview -and $goReview.Eligible -eq $true) {
+                $plan = Resolve-QuotaTeamPlan -TeamStates $states -DefaultImplTeam $DefaultImplTeam -CompletedStages $completed -FixedAssignees $fixed -ImplContributingTeams $implContributingTeams -PreferredTeams $preferredTeams -GoReview $goReview
+            }
+        }
+    } catch {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "Go 리뷰 대체 판정 실패(생략 유지): $($_.Exception.Message)" WARN }
+        $goReview = $null
+    }
     # 같은 팀이 맡으면 팀 기본 프로필 대신 원래 지정·유도된 프로필을 그대로 쓴다.
     $plan | Add-Member -NotePropertyName PreferredProfiles -NotePropertyValue @{ qa = $QaProfileName; integration = $IntegrationProfileName } -Force
     return [pscustomobject]@{
@@ -1510,6 +1546,7 @@ function Get-TeamQuotaPlanContext {
         DefaultImplTeam = $DefaultImplTeam
         ImplTeam = $implTeam
         ProviderHealthPath = $ProviderHealthPath
+        GoReview = $goReview
     }
 }
 
@@ -1618,25 +1655,57 @@ function Set-StageTeamPlanConfig {
         }
     } else {
         $role = if ($Stage -eq 'qa') { 'qa' } else { 'integration' }
-        $profileName = Resolve-TeamPlanProfileName -Team $team -Role $role
-        if ($TeamPlan.PSObject.Properties['PreferredProfiles'] -and (Get-TeamPlanProfileTeam ([string]$TeamPlan.PreferredProfiles[$role])) -eq $team) {
-            $profileName = [string]$TeamPlan.PreferredProfiles[$role]
-        }
-        if ([string]::IsNullOrWhiteSpace($profileName) -or $null -eq $ProfileConfig.profiles.$profileName) {
-            $result.Blocked = $true
-            $result.Reason = "No profile for team ${team} role ${role}"
-            return [pscustomobject]$result
-        }
-        $implFamilies = @()
-        if ($StageConfig.ContainsKey('impl')) {
-            foreach ($slot in @($StageConfig['impl'].ModelFallback)) {
-                if ($ProfileConfig.modelCatalog -and $ProfileConfig.modelCatalog.$slot) {
-                    $fam = [string]$ProfileConfig.modelCatalog.$slot.family
-                    if (-not [string]::IsNullOrWhiteSpace($fam) -and $fam -ne 'unknown' -and $implFamilies -notcontains $fam) { $implFamilies += $fam }
+        $isGoReview = ($Stage -eq 'qa' -and $stagePlan.Reason -eq 'go-review-substitute')
+        $goReviewProfileName = $null
+        $goReviewModel = $null
+        if ($isGoReview) {
+            # CFG142 P2/P4/R2: Go 대체 QA는 review 표시 모델의 전용 프로필을 쓰고, 제외 계열은
+            # 라우트 전체가 아니라 실제 기여 계열(R1)에서 계산한다.
+            $reviewModels = @()
+            if ($stagePlan.PSObject.Properties['ReviewModels'] -and $null -ne $stagePlan.ReviewModels -and @($stagePlan.ReviewModels).Count -gt 0) {
+                $reviewModels = @($stagePlan.ReviewModels | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            } elseif ($stagePlan.PSObject.Properties['ReviewModel'] -and -not [string]::IsNullOrWhiteSpace([string]$stagePlan.ReviewModel)) {
+                $reviewModels = @([string]$stagePlan.ReviewModel)
+            }
+            $reviewProfiles = @(Get-GoReviewReviewProfileNames -ProfileConfig $ProfileConfig -ReviewModels $reviewModels)
+            if ($reviewProfiles.Count -eq 0) {
+                $result.Blocked = $true
+                $result.Reason = "No Go review profile for models: $($reviewModels -join ', ')"
+                return [pscustomobject]$result
+            }
+            $goReviewProfileName = [string]$reviewProfiles[0]
+            $goReviewModel = [string]$reviewModels[0]
+            $implFamilies = @()
+            $famInfoForGo = Get-GoReviewContributingFamilies -ProfileConfig $ProfileConfig -RuntimeImplEntry (Get-ChainRuntimeImplEntry)
+            if ($famInfoForGo.Known -eq $true) { $implFamilies = @($famInfoForGo.Families) }
+            $chainNames = @()
+            foreach ($rp in $reviewProfiles) {
+                foreach ($cn in @(Resolve-ProfileChain -ProfileName $rp -Config $ProfileConfig)) {
+                    if ($chainNames -notcontains $cn) { $chainNames += $cn }
                 }
             }
+            $profileName = $goReviewProfileName
+        } else {
+            $profileName = Resolve-TeamPlanProfileName -Team $team -Role $role
+            if ($TeamPlan.PSObject.Properties['PreferredProfiles'] -and (Get-TeamPlanProfileTeam ([string]$TeamPlan.PreferredProfiles[$role])) -eq $team) {
+                $profileName = [string]$TeamPlan.PreferredProfiles[$role]
+            }
+            if ([string]::IsNullOrWhiteSpace($profileName) -or $null -eq $ProfileConfig.profiles.$profileName) {
+                $result.Blocked = $true
+                $result.Reason = "No profile for team ${team} role ${role}"
+                return [pscustomobject]$result
+            }
+            $implFamilies = @()
+            if ($StageConfig.ContainsKey('impl')) {
+                foreach ($slot in @($StageConfig['impl'].ModelFallback)) {
+                    if ($ProfileConfig.modelCatalog -and $ProfileConfig.modelCatalog.$slot) {
+                        $fam = [string]$ProfileConfig.modelCatalog.$slot.family
+                        if (-not [string]::IsNullOrWhiteSpace($fam) -and $fam -ne 'unknown' -and $implFamilies -notcontains $fam) { $implFamilies += $fam }
+                    }
+                }
+            }
+            $chainNames = Resolve-ProfileChain -ProfileName $profileName -Config $ProfileConfig
         }
-        $chainNames = Resolve-ProfileChain -ProfileName $profileName -Config $ProfileConfig
         $slots = Resolve-StageProfileSlots -ProfileNames $chainNames -Config $ProfileConfig -ImplementerFamilies $implFamilies -Stage $Stage
         if ($slots.Count -eq 0) {
             $result.Blocked = $true
@@ -1649,6 +1718,7 @@ function Set-StageTeamPlanConfig {
         $currentConfig.Adapter = [string]$slots[0].Adapter
         $currentConfig.Model = [string]$slots[0].Model
         $currentConfig.Team = $team
+        if ($isGoReview -and $goReviewModel) { $currentConfig.GoReviewModel = $goReviewModel }
         if ($currentConfig.Adapter -eq 'antigravity' -and -not $currentConfig.ContainsKey('ProjectId')) {
             $currentConfig.ProjectId = Resolve-AntigravityProjectId -RepositoryRoot $RepoRoot
         }
@@ -1659,6 +1729,14 @@ function Set-StageTeamPlanConfig {
         if ($Stage -eq 'integration' -and $null -ne $PipelineRouting -and $PipelineRouting.PSObject.Properties['IntegrationProfile']) {
             $resolvedProfile = Resolve-RoleProfile -Role integration -Config $ProfileConfig -ExplicitProfile $profileName
             $PipelineRouting.IntegrationProfile = $resolvedProfile
+        }
+        if ($isGoReview) {
+            $result.Applied = $true
+            $result | Add-Member -NotePropertyName GoReviewModel -NotePropertyValue $goReviewModel -Force
+            if ($previousTeam -ne 'opencode') {
+                $result.Reassignment = [ordered]@{ stage = 'qa'; from = $previousTeam; to = 'opencode'; reason = 'go-review-substitute'; reviewModel = $goReviewModel }
+            }
+            return [pscustomobject]$result
         }
     }
     $result.Applied = $true
@@ -1773,6 +1851,9 @@ function Set-PacketQaQuotaSkipEvidence {
         implTeams = @($ImplTeams)
     }
     Write-AtomicJson -Path $abs -Value $value -Depth 6
+    # QA 생략이 확정되면 이전 Go 같은 팀 QA 근거는 무효다.
+    $staleSameTeam = Resolve-RepoPath "$LogDir/$TaskId-qa-same-team.json"
+    if (Test-Path -LiteralPath $staleSameTeam) { Remove-Item -LiteralPath $staleSameTeam -Force -ErrorAction SilentlyContinue }
     Clear-QaQuotaSkipFailureMarker -TaskId $TaskId -LogDir $LogDir
     return $abs
 }
@@ -1785,6 +1866,11 @@ function Clear-StaleQaQuotaSkipEvidence {
     if (Test-Path -LiteralPath $skipAbs) {
         Remove-Item -LiteralPath $skipAbs -Force
         Write-Log "이전 QA 생략 근거 삭제: $TaskId-qa-skip.json" INFO
+    }
+    $sameTeamAbs = Resolve-RepoPath "$LogDir/$TaskId-qa-same-team.json"
+    if (Test-Path -LiteralPath $sameTeamAbs) {
+        Remove-Item -LiteralPath $sameTeamAbs -Force
+        Write-Log "이전 같은 팀 QA 근거 삭제: $TaskId-qa-same-team.json" INFO
     }
     if ([string]::IsNullOrWhiteSpace($PacketPath) -or -not (Test-Path -LiteralPath $PacketPath)) { return }
     $text = [System.IO.File]::ReadAllText($PacketPath, [System.Text.Encoding]::UTF8)
@@ -1803,7 +1889,11 @@ function Test-PipelineRoleContention {
     param(
         [string]$ImplPrincipal,
         [string]$QaPrincipal,
-        [string]$IntegrationPrincipal
+        [string]$IntegrationPrincipal,
+        # CFG142 P4: Go 대체 QA이고 구현·QA 모델 계열이 다를 때만 같은 principal을 허용한다.
+        [switch]$GoReviewSubstitute,
+        [string[]]$ImplModelFamilies = @(),
+        [string[]]$QaModelFamilies = @()
     )
     $stages = [ordered]@{
         impl = $ImplPrincipal
@@ -1817,6 +1907,16 @@ function Test-PipelineRoleContention {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         if ($seen.ContainsKey($p)) {
             $otherStage = $seen[$p]
+            $allowImplQa = $false
+            if ($GoReviewSubstitute -and $otherStage -eq 'impl' -and $stageName -eq 'qa') {
+                $implFams = @($ImplModelFamilies | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -and $_ -ne 'unknown' } | Select-Object -Unique)
+                $qaFams = @($QaModelFamilies | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -and $_ -ne 'unknown' } | Select-Object -Unique)
+                if ($implFams.Count -gt 0 -and $qaFams.Count -gt 0) {
+                    $overlap = @($implFams | Where-Object { $qaFams -contains $_ })
+                    if ($overlap.Count -eq 0) { $allowImplQa = $true }
+                }
+            }
+            if ($allowImplQa) { continue }
             $contentions += "$otherStage & $stageName share principal '$p'"
         } else {
             $seen[$p] = $stageName
@@ -2209,6 +2309,8 @@ function Dispatch-Stage {
     $script:StageTeamReassignments = @()
     $stagePacketPath = $null
     $stageTeamPlanContext = $null
+    $goReviewQaActive = $false
+    $goReviewQaModel = $null
     # CFG140(P2/R6): -ForceFreeModel·preferCost:free 실행은 무료 슬롯만 쓰는 정책이지 팀 안 폴백이 아니다.
     $implForceFreeActive = [bool]$script:ForceFreeModel
     if (-not $implForceFreeActive -and $script:ProfileConfig -and $script:ProfileConfig.PSObject.Properties['preferCost'] -and [string]$script:ProfileConfig.preferCost -eq 'free') { $implForceFreeActive = $true }
@@ -2219,7 +2321,7 @@ function Dispatch-Stage {
             try { $stagePacketPath = Find-PacketByTaskId -SearchTaskId $TaskId -ProjectPath $RepoRoot } catch { $stagePacketPath = $null }
         }
         $stageDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
-        $stageTeamPlanContext = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageDefaultImpl -RefreshTelemetry:(-not $DryRun) -Now (Get-Date)
+        $stageTeamPlanContext = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageDefaultImpl -RefreshTelemetry:(-not $DryRun) -Now (Get-Date) -AllowGoReviewQuery:($Stage -eq 'qa' -and -not $DryRun)
         $stagePlanEntry = $stageTeamPlanContext.Plan.Stages.$Stage
         if ($null -ne $stagePlanEntry) {
             if ($Stage -eq 'qa' -and $stageTeamPlanContext.Plan.Stages.integration.Action -eq 'wait') {
@@ -2250,6 +2352,12 @@ function Dispatch-Stage {
             if ($stageApplyResult.Reassignment) {
                 $script:StageTeamReassignments = @($stageApplyResult.Reassignment)
                 Write-Log ("쿼터 팀 전환: {0} {1} → {2} ({3})" -f $Stage, $stageApplyResult.Reassignment.from, $stageApplyResult.Reassignment.to, $stageApplyResult.Reassignment.reason) INFO
+            }
+            if ($Stage -eq 'qa' -and $stagePlanEntry.Reason -eq 'go-review-substitute' -and -not $stageApplyResult.Blocked) {
+                $goReviewQaActive = $true
+                if ($stageApplyResult.PSObject.Properties['GoReviewModel'] -and $stageApplyResult.GoReviewModel) { $goReviewQaModel = [string]$stageApplyResult.GoReviewModel }
+                elseif ($stagePlanEntry.PSObject.Properties['ReviewModel']) { $goReviewQaModel = [string]$stagePlanEntry.ReviewModel }
+                Write-Log "⚠️ [qa] Go 리뷰 대체 — 구현에 쓰지 않은 Go 모델($goReviewQaModel)로 QA를 수행합니다" WARN
             }
         }
     } catch {
@@ -2533,6 +2641,33 @@ function Dispatch-Stage {
                     }
                 }
             }
+            # CFG142 R5: 같은 팀 모델이 QA한 근거 파일. 체인·단독 ⑤·재개 모두 이 파일로 판정한다.
+            if (Get-Command Test-SameTeamQaEvidence -ErrorAction SilentlyContinue) {
+                $sameTeamEvidence = Test-SameTeamQaEvidence -TaskId $TaskId -LogDir $LogDir
+                $missingProof = $false
+                if (-not $sameTeamEvidence.Valid) {
+                    $missingProof = $sameTeamEvidence.Present
+                    if (-not $missingProof -and (Get-Command Read-ChainRuntime -ErrorAction SilentlyContinue)) {
+                        $qaRuntime = (Read-ChainRuntime).stages.qa
+                        $missingProof = ($qaRuntime.status -eq 'success' -and $qaRuntime.model -like 'opencode-go/*' -and -not $integrationQaSkip.Valid)
+                    }
+                }
+                if ($missingProof -or $sameTeamEvidence.SameTeamQa -or $sameTeamEvidence.CycleMismatch) {
+                    $sameTeamPromptLine = '같은 팀 모델이 QA를 수행했으니 해당 범위를 다시 확인하고, 완료 보고에 같은 팀 모델이 QA였음을 따로 적는다.'
+                    if ($basePrompt.IndexOf($sameTeamPromptLine, [System.StringComparison]::Ordinal) -lt 0) { $basePrompt = "$basePrompt $sameTeamPromptLine" }
+                    $applySameTeamPush = $false
+                    if ($missingProof -or $sameTeamEvidence.ForcePushRestriction) {
+                        $applySameTeamPush = $true
+                    } elseif (Get-Command Test-SameTeamQaSensitivePushRestriction -ErrorAction SilentlyContinue) {
+                        $applySameTeamPush = [bool](Test-SameTeamQaSensitivePushRestriction -PacketPath $pushPolicyPacket -SameTeamQa $true)
+                    }
+                    if ($applySameTeamPush) {
+                        $integrationPushRestricted = $true
+                        $sameTeamInstruction = Get-SameTeamQaPushProhibitionInstruction
+                        if ($basePrompt.IndexOf($sameTeamInstruction, [System.StringComparison]::Ordinal) -lt 0) { $basePrompt = "$basePrompt [push 금지] $sameTeamInstruction" }
+                    }
+                }
+            }
         }
     }
     $qaDispatchedAt = Clear-QaArtifacts -Stage $Stage -Config $config
@@ -2702,10 +2837,21 @@ function Dispatch-Stage {
             $suppressLeftoverNotice = $false
             $attemptLog = Get-AttemptLogPath -LogFile $logRel -CycleNumber $cycle.Id -AttemptNumber $attemptNumber
             Write-Log "시도 로그: $attemptLog (latest: $logRel)" INFO
+            if ($Stage -eq 'impl') { $attemptTree = Get-TreeState }
             $attemptResult = Invoke-ModelAttempt -Stage $Stage -Config $config -ToolCmd $toolCmd -AttemptLog $attemptLog -LatestLog $logRel -Cycle $cycle.Id -Model $model
             if ($null -ne $attemptResult.AttemptStartedAt) { $lastAttemptStartedAt = $attemptResult.AttemptStartedAt; $script:LastStageAttemptStartedAt = $attemptResult.AttemptStartedAt }
             $exit = $attemptResult.ExitCode
             $outcome = Classify-AttemptFailure -Attempt $attemptResult -Before $before -AttemptLog $attemptLog
+            # Same-team retries can switch models without ever switching teams. 'ok' attempts count too:
+            # 오염 복원은 오염 파일만 되돌리므로 정상 종료한 모델의 나머지 변경이 남은 채 다음 모델로 넘어간다.
+            if ($Stage -eq 'impl') {
+                $afterAttempt = Get-TreeState
+                if (-not $attemptTree.FingerprintOk -or -not $afterAttempt.FingerprintOk -or
+                    $attemptTree.Head -ne $afterAttempt.Head -or $attemptTree.Dirty -ne $afterAttempt.Dirty -or
+                    $attemptTree.Fingerprint -ne $afterAttempt.Fingerprint) {
+                    Record-ChainRuntime -Stage impl -Model $model -Status 'partial' -Reason 'attempt changed tree' -Adapter $config.Adapter -Team $config.Team
+                }
+            }
             # CFG138(R1): 인자 길이 초과는 공급자 건강도·콜레이트를 갱신하지 않는다(프롬프트 원인).
             if ($Stage -eq 'impl' -and $outcome -ne 'argument_too_long' -and (Get-Command Update-ProviderHealth -ErrorAction SilentlyContinue)) { Update-ProviderHealth -Model $model -Outcome $outcome -AttemptLog $attemptLog }
 
@@ -2901,8 +3047,19 @@ function Dispatch-Stage {
         }
     }
 
+    # CFG142: Go 대체 리뷰가 pass가 아닌 verdict(반려·손상)를 남겼으면 아래 두 생략 경로 모두 그 결과를 덮지 않는다.
+    $goReviewLeftVerdict = $false
+    if ($goReviewQaActive -and $config.VerdictFile) {
+        $goVerdictAbs = Resolve-RepoPath ([string]$config.VerdictFile)
+        if (Test-Path -LiteralPath $goVerdictAbs) {
+            $goVerdictValue = $null
+            try { $goVerdictValue = [string](Get-Content -LiteralPath $goVerdictAbs -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop).verdict } catch { }
+            $goReviewLeftVerdict = ($goVerdictValue -ne 'pass')
+        }
+    }
+
     # CFG139 P3: 단계 안에서 쿼터 사유로 모든 슬롯이 실패하면 그 팀을 out으로 두고 다시 계산한다(최대 3회).
-    $canTrySwitch = ($outcome -notin @('ok', 'authentication') -and $stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3)
+    $canTrySwitch = ($outcome -notin @('ok', 'authentication') -and $stageQuotaOutcomeSeen -and -not $stageNonQuotaFailureSeen -and $teamSwitchCount -lt 3 -and -not $goReviewLeftVerdict)
     if ($canTrySwitch) {
         $currentTeam = if ($config.ContainsKey('Team')) { [string]$config.Team } else { '' }
         if (-not [string]::IsNullOrWhiteSpace($currentTeam)) {
@@ -2913,7 +3070,7 @@ function Dispatch-Stage {
             $switchApplied = $false
             try {
                 $switchDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
-                $switchCtx = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $switchDefaultImpl -OverrideStates $overrideStates -Now (Get-Date)
+                $switchCtx = Get-TeamQuotaPlanContext -PacketPath $stagePacketPath -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $switchDefaultImpl -OverrideStates $overrideStates -Now (Get-Date) -AllowGoReviewQuery:($Stage -eq 'qa' -and -not $DryRun)
                 $switchStagePlan = $switchCtx.Plan.Stages.$Stage
                 if ($Stage -in @('qa','integration') -and $switchCtx.Plan.Stages.integration.Action -eq 'wait') {
                     return @{ Success = $false; FinalPending = $true; FailureReason = '최종 대기' }
@@ -2921,12 +3078,27 @@ function Dispatch-Stage {
                 if ($null -ne $switchStagePlan -and $switchStagePlan.Action -eq 'run') {
                     $beforeSwitchAdapter = [string]$config.Adapter
                     $switchApply = Set-StageTeamPlanConfig -Stage $Stage -TeamPlan $switchCtx.Plan -StageConfig $StageConfig -ProfileConfig $script:ProfileConfig -PipelineRouting $script:PipelineRouting -RepoRoot $RepoRoot -StateDetails $switchCtx.Details -ForceFreeModel:([bool]$script:ForceFreeModel)
-                    if ($switchApply.Applied -and $switchApply.Reassignment) {
+                    $switchGoReview = ($Stage -eq 'qa' -and $switchStagePlan.Reason -eq 'go-review-substitute' -and -not $switchApply.Blocked)
+                    if ($switchApply.Applied -and ($switchApply.Reassignment -or $switchGoReview)) {
                         $stageTeamOutOverrides = $overrideStates
                         $teamSwitchCount++
-                        $script:StageTeamReassignments += @($switchApply.Reassignment)
-                        try { Record-ChainRuntime -Stage $Stage -Model $model -Status 'quota_exhausted' -Reason ("quota team switch {0} -> {1}" -f $currentTeam, $switchApply.Reassignment.to) -Adapter $beforeSwitchAdapter -Team $currentTeam } catch { }
-                        Write-Log ("쿼터 팀 전환({0}/3): {1} {2} → {3} ({4})" -f $teamSwitchCount, $Stage, $switchApply.Reassignment.from, $switchApply.Reassignment.to, $switchApply.Reassignment.reason) INFO
+                        if ($switchApply.Reassignment) { $script:StageTeamReassignments += @($switchApply.Reassignment) }
+                        $switchTo = if ($switchApply.Reassignment) { [string]$switchApply.Reassignment.to } else { [string]$config.Team }
+                        try { Record-ChainRuntime -Stage $Stage -Model $model -Status 'quota_exhausted' -Reason ("quota team switch {0} -> {1}" -f $currentTeam, $switchTo) -Adapter $beforeSwitchAdapter -Team $currentTeam } catch { }
+                        if ($switchApply.Reassignment) {
+                            Write-Log ("쿼터 팀 전환({0}/3): {1} {2} → {3} ({4})" -f $teamSwitchCount, $Stage, $switchApply.Reassignment.from, $switchApply.Reassignment.to, $switchApply.Reassignment.reason) INFO
+                        } else {
+                            Write-Log ("쿼터 팀 전환({0}/3): {1} {2} → {3}" -f $teamSwitchCount, $Stage, $currentTeam, $switchTo) INFO
+                        }
+                        if ($switchGoReview) {
+                            $goReviewQaActive = $true
+                            if ($switchApply.PSObject.Properties['GoReviewModel'] -and $switchApply.GoReviewModel) { $goReviewQaModel = [string]$switchApply.GoReviewModel }
+                            elseif ($switchStagePlan.PSObject.Properties['ReviewModel']) { $goReviewQaModel = [string]$switchStagePlan.ReviewModel }
+                            Write-Log "⚠️ [qa] Go 리뷰 대체 — 구현에 쓰지 않은 Go 모델($goReviewQaModel)로 QA를 수행합니다" WARN
+                        } else {
+                            $goReviewQaActive = $false
+                            $goReviewQaModel = $null
+                        }
                         $lastDeterministicSig = $null
                         $consecutiveDeterministicCount = 0
                         $attemptFailures = @()
@@ -2940,6 +3112,7 @@ function Dispatch-Stage {
                         $switchApplied = $true
                     }
                 } elseif ($null -ne $switchStagePlan -and $switchStagePlan.Action -eq 'skip' -and $Stage -eq 'qa') {
+                    # R3: 생략 근거 기록 전 Go 대체 판정 함수는 위 Get-TeamQuotaPlanContext 안에서 이미 호출됐다.
                     $null = Set-PacketQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir -TeamStates $switchCtx.States -ImplTeams @($switchCtx.Plan.Stages.impl.Teams)
                     Write-Log '⚠️ [qa] QA 생략 — 쿼터 소진 (모든 QA 팀 소진)' WARN
                     return @{ Success = $true; FailureReason = $null; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; QaSkipped = $true; VerifyPassed = $true; QuotaPreempted = $quotaPreempted; Warnings = @() }
@@ -2953,6 +3126,17 @@ function Dispatch-Stage {
             }
             if ($switchApplied) { continue }
         }
+    }
+    # A substitute review that could not finish (outage, hang, timeout, crash) must not block the original
+    # quota-skip path.
+    if ($goReviewQaActive -and -not $goReviewLeftVerdict -and $outcome -notin @('ok','pollution') -and -not $DryRun -and (Ensure-PreviousSlotCleared -Stage $Stage)) {
+        Write-Log "⚠️ [qa] Go 대체 리뷰를 마치지 못해($outcome) 기존 동작대로 QA를 생략합니다 (시도별 사유: $($attemptFailures -join '; '))" WARN
+        if ($outcome -in @('hang','timeout')) { Write-KilledLeftover -Before $before -Stage $Stage -Context 'Go 대체 리뷰 강제 종료' }
+        $skipStates = $stageTeamPlanContext.States.Clone()
+        foreach ($key in $stageTeamOutOverrides.Keys) { $skipStates[$key] = $stageTeamOutOverrides[$key] }
+        if ($stageQuotaOutcomeSeen) { $skipStates['opencode-go'] = 'out' }
+        $null = Set-PacketQaQuotaSkipEvidence -PacketPath $stagePacketPath -TaskId $TaskId -LogDir $LogDir -TeamStates $skipStates -ImplTeams @($stageTeamPlanContext.Plan.Stages.impl.Teams)
+        return @{ Success = $true; QaDispatchedAt = $qaDispatchedAt; CycleId = $cycle.Id; QaSkipped = $true; VerifyPassed = $true; Warnings = @() }
     }
     if ($outcome -notin @('ok', 'authentication') -and $null -ne $pendingImplLedgerRecord) {
         $null = Record-StageAttempt -Stage $Stage -Signature $pendingImplLedgerRecord.Signature -FailureClass $pendingImplLedgerRecord.FailureClass
@@ -3066,6 +3250,32 @@ function Dispatch-Stage {
     }
     Write-StageState -Stage $Stage -Cycle $cycle.Id -State 'completed' -ProcessId $PID -EvidencePaths @($logRel) -Reason $successReason -Model $model
     Record-ChainRuntime -Stage $Stage -Model $model -Status 'success' -Reason $successReason -Adapter $config.Adapter -Team ([string]$config.Team) -ImplModelFallback $implModelFallback
+    # CFG142 R5: Go 대체 QA가 정상 종료하면 같은 팀 모델 QA 근거 파일을 남긴다(⑤ 프롬프트·push 감시 공용).
+    if ($Stage -eq 'qa' -and $goReviewQaActive -and -not $DryRun -and (Get-Command Set-SameTeamQaEvidence -ErrorAction SilentlyContinue)) {
+        try {
+            $sameTeamImplTeams = @()
+            $sameTeamImplModels = @()
+            $implEntryForEvidence = $null
+            if (Get-Command Get-ChainRuntimeImplEntry -ErrorAction SilentlyContinue) { $implEntryForEvidence = Get-ChainRuntimeImplEntry }
+            if ($null -ne $implEntryForEvidence) {
+                if ($implEntryForEvidence.PSObject.Properties['contributingTeams'] -and $null -ne $implEntryForEvidence.contributingTeams) {
+                    $sameTeamImplTeams = @($implEntryForEvidence.contributingTeams | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                }
+                if ($implEntryForEvidence.PSObject.Properties['contributingModels'] -and $null -ne $implEntryForEvidence.contributingModels) {
+                    $sameTeamImplModels = @($implEntryForEvidence.contributingModels)
+                }
+            }
+            if ($sameTeamImplTeams.Count -eq 0 -and $null -ne $stageTeamPlanContext -and $null -ne $stageTeamPlanContext.Plan) {
+                $planImplTeams = @($stageTeamPlanContext.Plan.Stages.impl.Teams | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                if ($planImplTeams.Count -gt 0) { $sameTeamImplTeams = @($planImplTeams) }
+            }
+            $evidenceModel = $model
+            if ([string]::IsNullOrWhiteSpace([string]$evidenceModel)) { $evidenceModel = $goReviewQaModel }
+            $null = Set-SameTeamQaEvidence -TaskId $TaskId -LogDir $LogDir -QaCycle $cycle.Id -ReviewModel ([string]$evidenceModel) -ImplTeams $sameTeamImplTeams -ImplModels $sameTeamImplModels
+        } catch {
+            Write-Log "⚠️ [qa] 같은 팀 QA 근거 파일 기록 실패(무시): $($_.Exception.Message)" WARN
+        }
+    }
     if ($Stage -eq 'integration') {
         try {
             $finalPendingPath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
@@ -3716,12 +3926,48 @@ function Resolve-DispatchPlan {
         if ($profileConfig.modelCatalog.$_) { [string]$profileConfig.modelCatalog.$_.family }
     } | Where-Object { $_ -and $_ -ne 'unknown' } | Select-Object -Unique)
 
+    # CFG142 R2: 팀 계획의 Go 대체 판정을 먼저 받은 뒤 최초 QA 후보 검사·경합 검사를 수행한다.
+    # Resolve-DispatchPlan은 네트워크를 호출하지 않는다(캐시만 읽는다).
+    $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
+    $providerHealthPath = Join-Path $stateRoot 'provider-health.json'
+    $initialDefaultImplTeam = Get-DefaultImplTeamFromRoute -Config $profileConfig
+    $initialPlanContext = $null
+    $initialPlanObj = $null
+    try {
+        $initialPlanContext = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $profileConfig -StageConfig $resolvedStageConfig -ProviderHealthPath $providerHealthPath -RuntimeRoleBinding $runtimeRoleBinding -PlanningProfileName $planningProfile -QaProfileName $pipelineRouting.QaProfile.Name -IntegrationProfileName $pipelineRouting.IntegrationProfile.Name -DefaultImplTeam $initialDefaultImplTeam
+        $initialPlanObj = $initialPlanContext.Plan
+    } catch {
+        if (Get-Command Get-TeamQuotaPlanContext -ErrorAction SilentlyContinue) { Write-Log "쿼터 팀 배정 계산 실패(캐시 기반 Go 판정 없이 진행): $($_.Exception.Message)" WARN }
+        $initialPlanContext = $null
+        $initialPlanObj = $null
+    }
+    $goQaSubstitute = ($null -ne $initialPlanObj -and $initialPlanObj.Stages.qa.Action -eq 'run' -and $initialPlanObj.Stages.qa.Reason -eq 'go-review-substitute')
+    $qaFamilyExclusions = $implFamilies
     $qaChainNames = Resolve-ProfileChain -ProfileName $pipelineRouting.QaProfile.Name -Config $profileConfig
-    $qaSlots = Resolve-StageProfileSlots -ProfileNames $qaChainNames -Config $profileConfig -ImplementerFamilies $implFamilies -Stage 'qa'
+    if ($goQaSubstitute) {
+        $qaReviewModels = @()
+        if ($initialPlanObj.Stages.qa.PSObject.Properties['ReviewModels'] -and $null -ne $initialPlanObj.Stages.qa.ReviewModels -and @($initialPlanObj.Stages.qa.ReviewModels).Count -gt 0) {
+            $qaReviewModels = @($initialPlanObj.Stages.qa.ReviewModels)
+        } elseif ($initialPlanObj.Stages.qa.PSObject.Properties['ReviewModel'] -and -not [string]::IsNullOrWhiteSpace([string]$initialPlanObj.Stages.qa.ReviewModel)) {
+            $qaReviewModels = @([string]$initialPlanObj.Stages.qa.ReviewModel)
+        }
+        $qaReviewProfiles = @(Get-GoReviewReviewProfileNames -ProfileConfig $profileConfig -ReviewModels $qaReviewModels)
+        if ($qaReviewProfiles.Count -gt 0) {
+            $qaChainNames = @()
+            foreach ($qaRp in $qaReviewProfiles) {
+                foreach ($qaCn in @(Resolve-ProfileChain -ProfileName $qaRp -Config $profileConfig)) {
+                    if ($qaChainNames -notcontains $qaCn) { $qaChainNames += $qaCn }
+                }
+            }
+        }
+        $qaFamInfo = Get-GoReviewContributingFamilies -ProfileConfig $profileConfig -RuntimeImplEntry (Get-ChainRuntimeImplEntry)
+        if ($qaFamInfo.Known -eq $true) { $qaFamilyExclusions = @($qaFamInfo.Families) } else { $qaFamilyExclusions = @() }
+    }
+    $qaSlots = Resolve-StageProfileSlots -ProfileNames $qaChainNames -Config $profileConfig -ImplementerFamilies $qaFamilyExclusions -Stage 'qa'
     if ($qaSlots.Count -eq 0) {
         $resolvedStageConfig.qa.ModelChain = @()
         $resolvedStageConfig.qa.ProfileChain = @()
-        Write-Log "❌ [qa] 구현자와 family가 겹치지 않는 QA 후보가 없음 — 사람 개입 필요 (구현 family: $($implFamilies -join ', '))" ERROR
+        Write-Log "❌ [qa] 구현자와 family가 겹치지 않는 QA 후보가 없음 — 사람 개입 필요 (구현 family: $($qaFamilyExclusions -join ', '))" ERROR
     } else {
         $resolvedStageConfig.qa.ModelChain = @($qaSlots | ForEach-Object { $_.Model })
         $resolvedStageConfig.qa.AdapterChain = @($qaSlots | ForEach-Object { $_.Adapter })
@@ -3762,16 +4008,15 @@ function Resolve-DispatchPlan {
         }
     }
 
-    $stateRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.agents\harness-state' } else { Join-Path ([IO.Path]::GetTempPath()) 'agents-harness-state' }
-    $providerHealthPath = Join-Path $stateRoot 'provider-health.json'
-
     # CFG139 R3: P1로 확정된 배정에 대해 구현·QA·최종 팀의 역할 경합을 검사한다(fail-closed).
     $initialPlanBlocked = $false
     $initialPlanBlockReason = $null
     try {
-        $initialDefaultImplTeam = Get-DefaultImplTeamFromRoute -Config $profileConfig
-        $initialPlanContext = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $profileConfig -StageConfig $resolvedStageConfig -ProviderHealthPath $providerHealthPath -RuntimeRoleBinding $runtimeRoleBinding -PlanningProfileName $planningProfile -QaProfileName $pipelineRouting.QaProfile.Name -IntegrationProfileName $pipelineRouting.IntegrationProfile.Name -DefaultImplTeam $initialDefaultImplTeam
-        $initialPlanObj = $initialPlanContext.Plan
+        if ($null -eq $initialPlanContext) {
+            $initialDefaultImplTeam = Get-DefaultImplTeamFromRoute -Config $profileConfig
+            $initialPlanContext = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $profileConfig -StageConfig $resolvedStageConfig -ProviderHealthPath $providerHealthPath -RuntimeRoleBinding $runtimeRoleBinding -PlanningProfileName $planningProfile -QaProfileName $pipelineRouting.QaProfile.Name -IntegrationProfileName $pipelineRouting.IntegrationProfile.Name -DefaultImplTeam $initialDefaultImplTeam
+        }
+        if ($null -eq $initialPlanObj) { $initialPlanObj = $initialPlanContext.Plan }
         foreach ($st in @('impl', 'qa', 'integration')) {
             $stPlan = $initialPlanObj.Stages.$st
             if ($null -ne $stPlan -and $stPlan.Action -eq 'stop' -and $stPlan.Reason -eq 'role-contention') {
@@ -3789,12 +4034,46 @@ function Resolve-DispatchPlan {
         } elseif ($initialPlanObj.Stages.impl.Team) { $implSet = @([string]$initialPlanObj.Stages.impl.Team) }
         $qaTeamNominalCheck = if ($initialPlanObj.Stages.qa.Action -eq 'run') { [string]$initialPlanObj.Stages.qa.Team } else { $null }
         $finalTeamNominalCheck = if ($initialPlanObj.Stages.integration.Action -eq 'run') { [string]$initialPlanObj.Stages.integration.Team } else { $null }
-        $planContentionDetails = @()
-        if ($qaTeamNominalCheck) {
-            if ($implSet -contains $qaTeamNominalCheck) { $planContentionDetails += "impl & qa share team '$qaTeamNominalCheck'" }
-            if ($finalTeamNominalCheck -and $qaTeamNominalCheck -eq $finalTeamNominalCheck) { $planContentionDetails += "qa & integration share team '$qaTeamNominalCheck'" }
+        # CFG142 P4/R2: Go 대체 QA이고 실제 기여 계열과 리뷰 모델 계열이 다를 때만 구현·QA 같은 팀(principal)을 허용한다.
+        $goQaSameTeamAllowed = $false
+        $goQaImplFamilies = @()
+        $goQaReviewFamilies = @()
+        if ($goQaSubstitute) {
+            $goFamInfo = Get-GoReviewContributingFamilies -ProfileConfig $profileConfig -RuntimeImplEntry (Get-ChainRuntimeImplEntry)
+            if ($goFamInfo.Known -eq $true) {
+                $goQaImplFamilies = @($goFamInfo.Families)
+                $goReviewModelsForCheck = @()
+                if ($initialPlanObj.Stages.qa.PSObject.Properties['ReviewModels'] -and $null -ne $initialPlanObj.Stages.qa.ReviewModels) { $goReviewModelsForCheck = @($initialPlanObj.Stages.qa.ReviewModels) }
+                elseif ($initialPlanObj.Stages.qa.PSObject.Properties['ReviewModel']) { $goReviewModelsForCheck = @([string]$initialPlanObj.Stages.qa.ReviewModel) }
+                foreach ($grm in $goReviewModelsForCheck) {
+                    $grmMeta = $null
+                    if ($profileConfig.modelCatalog) { $grmMeta = $profileConfig.modelCatalog.([string]$grm) }
+                    if ($null -ne $grmMeta) {
+                        $grmFam = ([string]$grmMeta.family).Trim().ToLowerInvariant()
+                        if (-not [string]::IsNullOrWhiteSpace($grmFam) -and $grmFam -ne 'unknown' -and $goQaReviewFamilies -notcontains $grmFam) { $goQaReviewFamilies += $grmFam }
+                    }
+                }
+                if ($goQaImplFamilies.Count -gt 0 -and $goQaReviewFamilies.Count -gt 0) {
+                    $famOverlap = @($goQaImplFamilies | Where-Object { $goQaReviewFamilies -contains $_ })
+                    if ($famOverlap.Count -eq 0) { $goQaSameTeamAllowed = $true }
+                }
+            }
         }
-        if ($finalTeamNominalCheck -and $implSet -contains $finalTeamNominalCheck) { $planContentionDetails += "impl & integration share team '$finalTeamNominalCheck'" }
+        $qaPrincipalCheck = if ($qaTeamNominalCheck) { ConvertTo-GoReviewTeamKey -Team $qaTeamNominalCheck } else { $null }
+        $finalPrincipalCheck = if ($finalTeamNominalCheck) { ConvertTo-GoReviewTeamKey -Team $finalTeamNominalCheck } else { $null }
+        $implPrincipalList = @()
+        foreach ($implSetTeam in @($implSet)) {
+            $ik = ConvertTo-GoReviewTeamKey -Team $implSetTeam
+            if (-not [string]::IsNullOrWhiteSpace($ik) -and $implPrincipalList -notcontains $ik) { $implPrincipalList += $ik }
+        }
+        if ($implPrincipalList.Count -eq 0) { $implPrincipalList = @($null) }
+        $planContentionDetails = @()
+        foreach ($implPrincipalCheck in $implPrincipalList) {
+            $planContentionCheck = Test-PipelineRoleContention -ImplPrincipal $implPrincipalCheck -QaPrincipal $qaPrincipalCheck -IntegrationPrincipal $finalPrincipalCheck -GoReviewSubstitute:$goQaSameTeamAllowed -ImplModelFamilies $goQaImplFamilies -QaModelFamilies $goQaReviewFamilies
+            if ($planContentionCheck.Contention -and $planContentionDetails -notcontains [string]$planContentionCheck.Details) {
+                $planContentionDetails += [string]$planContentionCheck.Details
+            }
+        }
         if ($planContentionDetails.Count -gt 0) {
             $initialPlanBlocked = $true
             if (-not $initialPlanBlockReason) { $initialPlanBlockReason = ($planContentionDetails -join '; ') }
@@ -4197,7 +4476,7 @@ function Invoke-DispatchChain {
         foreach ($stage in $stagesToRun) {
             try {
                 $stageLoopDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
-                $stageLoopCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageLoopDefaultImpl -Now (Get-Date)
+                $stageLoopCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $stageLoopDefaultImpl -Now (Get-Date) -AllowGoReviewQuery:($stage -eq 'qa' -and -not $DryRun)
                 $stageLoopPlan = $stageLoopCtx.Plan.Stages.$stage
                 if ($stage -in @('qa', 'integration') -and $stageLoopCtx.Plan.Stages.integration.Action -eq 'wait') {
                     if ($DryRun) { return 1 }
@@ -4305,6 +4584,14 @@ function Invoke-DispatchChain {
                     $fpSuccessPath = Resolve-RepoPath "$LogDir/$TaskId-final-pending.json"
                     if (Test-Path -LiteralPath $fpSuccessPath) { Remove-Item -LiteralPath $fpSuccessPath -Force -ErrorAction SilentlyContinue }
                 } catch { }
+            }
+            if ($stage -eq 'qa' -and $result.Success -and -not $result.QaSkipped -and -not $DryRun -and (Get-Command Read-ChainRuntime -ErrorAction SilentlyContinue)) {
+                $actualQa = (Read-ChainRuntime).stages.qa
+                foreach ($change in @($chainTeamReassignments) + @($script:StageTeamReassignments)) {
+                    if ($change.reason -eq 'go-review-substitute' -and $actualQa.model -like 'opencode-go/*') {
+                        $change.reviewModel = [string]$actualQa.model
+                    }
+                }
             }
             if ($script:StageTeamReassignments) {
                 foreach ($stageReassign in @($script:StageTeamReassignments)) {
@@ -4439,7 +4726,7 @@ function Invoke-DispatchChain {
         if ($singleStage -eq 'qa' -or $singleStage -eq 'integration') {
             try {
                 $singleDefaultImpl = Get-DefaultImplTeamFromRoute -Config $script:ProfileConfig
-                $singleCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $singleDefaultImpl -Now (Get-Date)
+                $singleCtx = Get-TeamQuotaPlanContext -PacketPath $checkPipelinePacket -ProfileConfig $script:ProfileConfig -StageConfig $StageConfig -ProviderHealthPath $script:ProviderHealthPath -RuntimeRoleBinding $script:RuntimeRoleBinding -DefaultImplTeam $singleDefaultImpl -Now (Get-Date) -AllowGoReviewQuery:($singleStage -eq 'qa' -and -not $DryRun)
                 $singlePlanEntry = $singleCtx.Plan.Stages.$singleStage
                 if ($singleCtx.Plan.Stages.integration.Action -eq 'wait') {
                     if ($DryRun) { return 1 }

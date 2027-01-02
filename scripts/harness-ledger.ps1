@@ -144,14 +144,62 @@ function Record-ChainRuntime {
         }
     }
     $existingImplTeams = @()
+    $existingImplModels = @()
+    $historyIncomplete = $false
     if ($Stage -eq 'impl') {
         $existingImplTeams = @(Get-RecordedImplTeams -Entry $runtime.stages.impl)
+        if ($runtime.stages.impl) {
+            $historyIncomplete = [bool]$runtime.stages.impl.contributionHistoryIncomplete -or -not $runtime.stages.impl.contributingModels
+        }
+        if ($null -ne $runtime.stages.impl -and $runtime.stages.impl.PSObject.Properties['contributingModels'] -and $null -ne $runtime.stages.impl.contributingModels) {
+            $existingImplModels = @($runtime.stages.impl.contributingModels | Where-Object { $null -ne $_ })
+        }
     }
     $allContributingTeams = @()
     foreach ($t in @($existingImplTeams + @($ContributingTeams))) {
         if (-not [string]::IsNullOrWhiteSpace([string]$t) -and $allContributingTeams -notcontains [string]$t) { $allContributingTeams += [string]$t }
     }
     if ($Stage -eq 'impl' -and -not [string]::IsNullOrWhiteSpace($Team) -and $allContributingTeams -notcontains $Team) { $allContributingTeams += $Team }
+    # CFG142 R1: 구현 시도 모델·계열을 누적한다 — 마지막 기록이 앞 기록을 덮지 않는다.
+    $allContributingModels = @()
+    foreach ($em in @($existingImplModels)) {
+        $emModel = ''; $emFamily = ''; $emTeam = ''
+        if ($em -is [string]) { $emModel = [string]$em }
+        elseif ($em -is [System.Collections.IDictionary]) {
+            if ($em.Contains('model')) { $emModel = [string]$em['model'] }
+            if ($em.Contains('family')) { $emFamily = [string]$em['family'] }
+            if ($em.Contains('team')) { $emTeam = [string]$em['team'] }
+        } else {
+            if ($em.PSObject.Properties['model']) { $emModel = [string]$em.model }
+            if ($em.PSObject.Properties['family']) { $emFamily = [string]$em.family }
+            if ($em.PSObject.Properties['team']) { $emTeam = [string]$em.team }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($emModel)) {
+            $allContributingModels += [pscustomobject]@{ model = $emModel; family = $emFamily; team = $emTeam }
+        }
+    }
+    if ($Stage -eq 'impl' -and -not [string]::IsNullOrWhiteSpace($Model)) {
+        $modelTeam = [string]$Team
+        if ([string]::IsNullOrWhiteSpace($modelTeam)) {
+            if ($principal) { $modelTeam = $principal }
+            elseif ($adapter) { $modelTeam = $adapter }
+        }
+        $merged = $false
+        for ($mi = 0; $mi -lt $allContributingModels.Count; $mi++) {
+            if ([string]$allContributingModels[$mi].model -eq $Model) {
+                $keepFamily = $allContributingModels[$mi].family
+                if ([string]::IsNullOrWhiteSpace($keepFamily)) { $keepFamily = $family }
+                $keepTeam = $allContributingModels[$mi].team
+                if ([string]::IsNullOrWhiteSpace($keepTeam)) { $keepTeam = $modelTeam }
+                $allContributingModels[$mi] = [pscustomobject]@{ model = $Model; family = $keepFamily; team = $keepTeam }
+                $merged = $true
+                break
+            }
+        }
+        if (-not $merged) {
+            $allContributingModels += [pscustomobject]@{ model = $Model; family = $family; team = $modelTeam }
+        }
+    }
 
     $entry = [pscustomobject]@{
         stage = $Stage
@@ -168,6 +216,8 @@ function Record-ChainRuntime {
     if ($Stage -eq 'impl') {
         # CFG140(R3): 팀 안 유료→무료 모델 교체 내역. 구현을 다시 실행하면 새 결과로 덮는다(null 포함).
         $entry | Add-Member -NotePropertyName 'implModelFallback' -NotePropertyValue $ImplModelFallback -Force
+        if ($historyIncomplete) { $entry | Add-Member -NotePropertyName contributionHistoryIncomplete -NotePropertyValue $true -Force }
+        $entry | Add-Member -NotePropertyName 'contributingModels' -NotePropertyValue @($allContributingModels) -Force
     }
     $runtime.stages | Add-Member -NotePropertyName $Stage -NotePropertyValue $entry -Force
     Write-ChainRuntime -Runtime $runtime

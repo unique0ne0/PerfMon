@@ -335,6 +335,8 @@ function Invoke-TeamPlanCompute {
 
 function Resolve-QuotaTeamPlan {
     # Pure function: maps team states + completed/fixed assignees to per-stage team plans.
+    # CFG142: optional -GoReview ({Eligible; PlanningReviewModel; QaModel; QaModels}) fills
+    # skip/no-eligible-team review slots with an opencode Go model when quota allows.
     param(
         [hashtable]$TeamStates = @{},
         [string]$DefaultImplTeam = 'opencode',
@@ -342,7 +344,8 @@ function Resolve-QuotaTeamPlan {
         [hashtable]$FixedAssignees = @{},
         [object[]]$ImplContributingTeams = @(),
         # 직접 지정된 기본 담당(planning·qa·integration) — 가용하면 표의 기본 순서보다 먼저 쓴다.
-        [hashtable]$PreferredTeams = @{}
+        [hashtable]$PreferredTeams = @{},
+        [object]$GoReview = $null
     )
     if ($null -eq $TeamStates) { $TeamStates = @{} }
     if ($null -eq $CompletedStages) { $CompletedStages = @{} }
@@ -365,11 +368,53 @@ function Resolve-QuotaTeamPlan {
     $claudeRaw = Get-TeamPlanRawState -TeamStates $TeamStates -Team 'claude'
     $claudeProxied = ($claudeRaw -eq 'low' -or $claudeRaw -eq 'out')
     $first = Invoke-TeamPlanCompute -TeamStates $TeamStates -DefaultImplTeam $DefaultImplTeam -CompletedStages $CompletedStages -FixedAssignees $FixedAssignees -TreatLowAsExhausted $true -ClaudeProxied $claudeProxied -ImplContributingTeams $ImplContributingTeams -PreferredTeams $PreferredTeams
+    $finalPlan = $first
     if ($first.Stages.qa.Action -eq 'skip' -or $first.Stages.integration.Action -eq 'wait') {
-        $second = Invoke-TeamPlanCompute -TeamStates $TeamStates -DefaultImplTeam $DefaultImplTeam -CompletedStages $CompletedStages -FixedAssignees $FixedAssignees -TreatLowAsExhausted $false -ClaudeProxied $claudeProxied -ImplContributingTeams $ImplContributingTeams -PreferredTeams $PreferredTeams
-        return $second
+        $finalPlan = Invoke-TeamPlanCompute -TeamStates $TeamStates -DefaultImplTeam $DefaultImplTeam -CompletedStages $CompletedStages -FixedAssignees $FixedAssignees -TreatLowAsExhausted $false -ClaudeProxied $claudeProxied -ImplContributingTeams $ImplContributingTeams -PreferredTeams $PreferredTeams
     }
-    return $first
+    # CFG142 P1: Go 대체는 기존 1차·2차 계산이 끝난 최종 결과의 생략 자리(skip/no-eligible-team)만 채운다.
+    # completed·fixed-*·role-contention·최종 wait는 건드리지 않는다. -GoReview 없으면 완전히 동일하다.
+    if ($null -ne $GoReview -and $GoReview.PSObject.Properties['Eligible'] -and $GoReview.Eligible -eq $true) {
+        $reviewStage = $finalPlan.Stages.planning_review
+        if ($null -ne $reviewStage -and $reviewStage.Action -eq 'skip' -and $reviewStage.Reason -eq 'no-eligible-team') {
+            $reviewModel = $null
+            if ($GoReview.PSObject.Properties['PlanningReviewModel'] -and -not [string]::IsNullOrWhiteSpace([string]$GoReview.PlanningReviewModel)) {
+                $reviewModel = [string]$GoReview.PlanningReviewModel
+            }
+            if ($reviewModel) {
+                $reviewStage.Team = 'opencode'
+                $reviewStage.Teams = @('opencode')
+                $reviewStage.Action = 'run'
+                $reviewStage.Reason = 'go-review-substitute'
+                $reviewStage | Add-Member -NotePropertyName ReviewModel -NotePropertyValue $reviewModel -Force
+                $reviewStage | Add-Member -NotePropertyName ReviewModels -NotePropertyValue @($reviewModel) -Force
+            }
+        }
+        # 최종이 wait이면 QA도 채우지 않는다(지금의 최종 대기 흐름 유지).
+        if ($finalPlan.Stages.integration.Action -ne 'wait') {
+            $qaStage = $finalPlan.Stages.qa
+            if ($null -ne $qaStage -and $qaStage.Action -eq 'skip' -and $qaStage.Reason -eq 'no-eligible-team') {
+                $qaModel = $null
+                if ($GoReview.PSObject.Properties['QaModel'] -and -not [string]::IsNullOrWhiteSpace([string]$GoReview.QaModel)) {
+                    $qaModel = [string]$GoReview.QaModel
+                }
+                if ($qaModel) {
+                    $qaModels = @($qaModel)
+                    if ($GoReview.PSObject.Properties['QaModels'] -and $null -ne $GoReview.QaModels -and @($GoReview.QaModels).Count -gt 0) {
+                        $qaModels = @($GoReview.QaModels | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                    }
+                    if ($qaModels.Count -eq 0) { $qaModels = @($qaModel) }
+                    $qaStage.Team = 'opencode'
+                    $qaStage.Teams = @('opencode')
+                    $qaStage.Action = 'run'
+                    $qaStage.Reason = 'go-review-substitute'
+                    $qaStage | Add-Member -NotePropertyName ReviewModel -NotePropertyValue $qaModel -Force
+                    $qaStage | Add-Member -NotePropertyName ReviewModels -NotePropertyValue @($qaModels) -Force
+                }
+            }
+        }
+    }
+    return $finalPlan
 }
 
 function ConvertTo-TeamQuotaStateFromProviderState {

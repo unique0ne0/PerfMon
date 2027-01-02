@@ -14,6 +14,12 @@
     "planning": "claude-planning",
     "orchestration": "gemini-driver"
   },
+  "goReviewPolicy": {
+    "enabled": true,
+    "models": ["opencode-go/mimo-v2.6-flash", "opencode-go/glm-5.3-flash"],
+    "minRemainingPercent": 10,
+    "telemetryMaxAgeMinutes": 10
+  },
   "profiles": {
     "claude-planning": { "adapter": "claude", "family": "claude", "model": "claude-sonnet-5-6", "fallbackProfiles": [] },
     "claude-planning-opus": { "adapter": "claude", "family": "claude", "model": "claude-opus-5-6", "fallbackProfiles": ["claude-planning"] },
@@ -42,6 +48,8 @@
     "opencode-planning": { "adapter": "opencode", "family": "deepseek", "model": "opencode/big-pickle", "fallbackProfiles": [] },
     "opencode-driver": { "adapter": "opencode", "family": "deepseek", "model": "opencode/big-pickle", "fallbackProfiles": ["codex-driver"] },
     "opencode-qa": { "adapter": "opencode", "family": "deepseek", "model": "opencode/big-pickle", "fallbackProfiles": [] },
+    "opencode-go-review-mimo": { "adapter": "opencode", "family": "mimo", "model": "opencode-go/mimo-v2.6-flash", "fallbackProfiles": [] },
+    "opencode-go-review-glm": { "adapter": "opencode", "family": "glm", "model": "opencode-go/glm-5.3-flash", "fallbackProfiles": [] },
     "opencode-integration": { "adapter": "opencode", "family": "deepseek", "model": "opencode/big-pickle", "fallbackProfiles": [] },
     "gemini-integration": { "adapter": "antigravity", "family": "gemini", "model": "gemini-helium-medium", "fallbackProfiles": ["gemini-integration-hydrogen"] },
     "gemini-integration-hydrogen": { "adapter": "antigravity", "family": "gemini", "model": "gemini-4-hydrogen-medium", "fallbackProfiles": [] }
