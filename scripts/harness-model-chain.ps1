@@ -38,6 +38,9 @@ function Get-SwitchableFailureClass {
     # 뒤 글자가 함께 깨지므로 그 자리는 글자 수만 본다. 로그 인용과 구분하려고 줄 맨 앞의 `ERROR:`만 인정한다.
     if ($plainTail -match '(?m)^ERROR:\s*You.{1,4}e hit your usage limit') { return 'quota' }
 
+    # agy 한도 문구. 같은 실패를 사람용 줄과 `AGY_ERROR:` JSON 줄로 함께 출력한다.
+    if ($plainTail -match '(?m)^(error:\s*Individual quota reached|AGY_ERROR:.*RESOURCE_EXHAUSTED)') { return 'quota' }
+
     $unavailablePatterns = @(
         'only available hosted in China',
         'requires explicit opt in',
