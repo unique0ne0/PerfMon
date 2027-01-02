@@ -28,6 +28,16 @@ function Get-SwitchableFailureClass {
         if ($Tail -match [regex]::Escape($p)) { return 'quota' }
     }
 
+    # opencode v2는 한도·키 오류의 원문을 자체 문구로 바꿔 출력한다. 흔한 표현이라 작업 로그의 인용과
+    # 섞이지 않게, ANSI 코드를 뗀 뒤 `Error:`로 시작하는 줄만 본다.
+    $plainTail = [regex]::Replace($Tail, '\x1b\[[0-9;?]*[A-Za-z]', '')
+    if ($plainTail -match "(?m)^\s*Error:\s*(OpenCode Go (.{1,40} )?usage limit reached|(Free|Workspace) usage limit reached|You've reached the spend limit for this model)") { return 'quota' }
+    if ($plainTail -match '(?m)^\s*Error:\s*Invalid credential') { return 'unavailable' }
+
+    # Codex 한도 문구. 따옴표가 곧은 것과 굽은 것이 모두 나오고, PS 5.1이 로그를 ANSI로 읽으면 굽은 따옴표와
+    # 뒤 글자가 함께 깨지므로 그 자리는 글자 수만 본다. 로그 인용과 구분하려고 줄 맨 앞의 `ERROR:`만 인정한다.
+    if ($plainTail -match '(?m)^ERROR:\s*You.{1,4}e hit your usage limit') { return 'quota' }
+
     $unavailablePatterns = @(
         'only available hosted in China',
         'requires explicit opt in',
